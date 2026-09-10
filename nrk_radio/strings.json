@@ -1,0 +1,11 @@
+{
+  "config_entries": {
+    "max_episodes": {
+      "label": "Maximum number of episodes per podcast (0 for all)",
+      "description": "Limits how many episodes are fetched for each podcast. The most recent episodes are kept. Useful for long-running series with hundreds of episodes."
+    }
+  },
+  "manifest": {
+    "description": "Stream podcasts from NRK, the Norwegian public broadcaster."
+  }
+}

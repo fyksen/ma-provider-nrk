@@ -1,0 +1,240 @@
+"""
+Thin async client and parsers for NRK's public PS API (psapi.nrk.no).
+
+The API is the one NRK's own Radio app talks to. It needs no key and no login for
+the podcast catalog; episodes are served as plain, unencrypted MP3 files.
+"""
+
+from __future__ import annotations
+
+import re
+from typing import TYPE_CHECKING, Any
+
+if TYPE_CHECKING:
+    from aiohttp import ClientSession
+
+PSAPI_BASE = "https://psapi.nrk.no"
+
+# psapi rejects take values above this
+MAX_TAKE = 1000
+
+# The podcast catalog is exposed per category. Ids and titles are the ones
+# /radio/pages reports, in the order the app shows them.
+CATEGORIES: tuple[tuple[str, str], ...] = (
+    ("podcast", "Podkast"),
+    ("dokumentar", "Dokumentar"),
+    ("hoerespill", "Lyddrama"),
+    ("humor", "Humor og prateprogram"),
+    ("kultur", "Kultur og samfunn"),
+    ("musikk", "Musikk"),
+    ("forstaa", "Nyheter"),
+    ("sport", "Sport"),
+    ("barn", "Barn"),
+    ("samisk", "Sápmi"),
+    ("alt-innhold", "Alt innhold"),
+)
+
+CATEGORY_TITLES = dict(CATEGORIES)
+
+
+class NrkApiError(Exception):
+    """Raised when psapi answers with something we cannot use."""
+
+
+class NrkNotFoundError(NrkApiError):
+    """Raised when psapi has no such series, season or episode."""
+
+
+class NrkApi:
+    """Minimal async wrapper around the psapi endpoints this provider needs."""
+
+    def __init__(self, session: ClientSession) -> None:
+        """Initialize with the (shared) aiohttp session to use."""
+        self.session = session
+
+    async def get(self, path: str, **params: Any) -> dict[str, Any]:
+        """
+        GET a psapi path and return the decoded JSON object.
+
+        :param path: Path relative to the psapi root, leading slash included.
+        :param params: Query parameters; entries with a None value are dropped.
+        """
+        query = {key: str(val) for key, val in params.items() if val is not None}
+        async with self.session.get(
+            f"{PSAPI_BASE}{path}",
+            params=query,
+            headers={"accept": "application/json"},
+        ) as response:
+            if response.status == 404:
+                raise NrkNotFoundError(f"psapi has no {path}")
+            if response.status != 200:
+                raise NrkApiError(f"psapi returned HTTP {response.status} for {path}")
+            data: dict[str, Any] = await response.json()
+            return data
+
+    async def catalog(
+        self, category: str = "podcast", letter: str | None = None, take: int = MAX_TAKE
+    ) -> dict[str, Any]:
+        """
+        Return one page of a category's series catalog.
+
+        :param category: A category id from CATEGORIES.
+        :param letter: Restrict to series whose title starts with this letter.
+        :param take: How many entries to return, capped at MAX_TAKE.
+        """
+        return await self.get(
+            f"/radio/search/categories/{category}",
+            take=min(take, MAX_TAKE),
+            letter=letter,
+        )
+
+    async def search(self, query: str, take: int = 20) -> dict[str, Any]:
+        """Search the radio catalog for series and episodes matching a query."""
+        return await self.get("/radio/search/search", q=query, take=min(take, MAX_TAKE))
+
+    async def series(self, series_id: str, season_id: str | None = None) -> dict[str, Any]:
+        """Return the catalog entry for a podcast series, or one of its custom seasons."""
+        return await self.get(catalog_path(series_id, season_id))
+
+    async def episodes(
+        self, series_id: str, season_id: str | None = None, page_size: int = 50
+    ) -> list[dict[str, Any]]:
+        """
+        Return every episode of a series or custom season, newest first.
+
+        psapi pages these and reports no total, so follow the `next` link until it stops.
+
+        :param page_size: Episodes to request per call.
+        """
+        path: str | None = f"{catalog_path(series_id, season_id)}/episodes"
+        params: dict[str, Any] = {"page": 1, "pageSize": page_size}
+        collected: list[dict[str, Any]] = []
+        seen: set[str] = set()
+        while path:
+            data = await self.get(path, **params)
+            # a `next` link is present even on the last page, so stop on an empty page
+            page = data.get("_embedded", {}).get("episodes") or []
+            if not page:
+                break
+            collected.extend(page)
+            next_link = data.get("_links", {}).get("next", {}).get("href")
+            # psapi's next link carries its own query string, and repeats itself once the
+            # pages run out - guard against following it in circles
+            if not next_link or next_link in seen:
+                break
+            seen.add(next_link)
+            path, params = next_link, {}
+        return collected
+
+    async def manifest(self, episode_id: str) -> dict[str, Any]:
+        """Return the playback manifest for a podcast episode."""
+        return await self.get(f"/playback/manifest/podcast/{episode_id}")
+
+
+def catalog_path(series_id: str, season_id: str | None = None) -> str:
+    """Return the catalog path for a series, or for one of its custom seasons."""
+    if season_id:
+        return f"/radio/catalog/podcast/{series_id}/seasons/{season_id}"
+    return f"/radio/catalog/podcast/{series_id}"
+
+
+# --- item id encoding -------------------------------------------------------
+#
+# A third of NRK's podcast catalog are "custom seasons": a season of an umbrella
+# series that stands on its own as a podcast (e.g. the season "11. september" of
+# the series "krig_og_fred"). Those need both ids to address, so a podcast id is
+# either "<series>" or "<series> <season>", and an episode id appends the episode
+# to its podcast id. NRK's own ids never contain a space, so it round-trips.
+
+
+def make_podcast_id(series_id: str, season_id: str | None = None) -> str:
+    """Return the provider item id for a series or custom season."""
+    return f"{series_id} {season_id}" if season_id else series_id
+
+
+def split_podcast_id(podcast_id: str) -> tuple[str, str | None]:
+    """Return the (series id, season id) a podcast item id addresses."""
+    series_id, _, season_id = podcast_id.partition(" ")
+    return series_id, season_id or None
+
+
+def make_episode_id(podcast_id: str, episode_id: str) -> str:
+    """Return the provider item id for an episode of the given podcast."""
+    return f"{podcast_id} {episode_id}"
+
+
+def split_episode_id(item_id: str) -> tuple[str, str]:
+    """Return the (podcast item id, NRK episode id) an episode item id addresses."""
+    podcast_id, _, episode_id = item_id.rpartition(" ")
+    if not podcast_id:
+        raise ValueError(f"not an episode id: {item_id!r}")
+    return podcast_id, episode_id
+
+
+# --- value parsers ----------------------------------------------------------
+
+_DURATION_RE = re.compile(
+    r"^P(?:(?P<days>\d+)D)?"
+    r"(?:T(?:(?P<hours>\d+)H)?(?:(?P<minutes>\d+)M)?(?:(?P<seconds>[\d.]+)S)?)?$"
+)
+
+
+def parse_duration(value: str | None) -> int:
+    """
+    Return an ISO-8601 duration such as `PT35M53S` as whole seconds.
+
+    Returns 0 for a missing or unreadable value, which is what MA uses for "unknown".
+    """
+    if not value or not (match := _DURATION_RE.match(value)):
+        return 0
+    parts = {key: float(val) for key, val in match.groupdict(default="0").items()}
+    return int(
+        parts["days"] * 86400 + parts["hours"] * 3600 + parts["minutes"] * 60 + parts["seconds"]
+    )
+
+
+def image_urls(images: list[dict[str, Any]] | None) -> list[str]:
+    """
+    Return the urls of an NRK image set, widest first.
+
+    psapi spells the url key `uri` in catalog and search results but `url` in episode
+    entries, and both shapes turn up on the same item, so accept either.
+    """
+    if not images:
+        return []
+    widest = sorted(images, key=lambda img: img.get("width") or 0, reverse=True)
+    return [url for img in widest if (url := img.get("uri") or img.get("url"))]
+
+
+def duration_from_manifest(manifest: dict[str, Any]) -> int:
+    """
+    Return the episode duration a playback manifest reports, in seconds.
+
+    The manifest carries it inside its `playable` block; the metadata endpoint puts the
+    same value at the root, so fall back to that.
+    """
+    playable = manifest.get("playable") or {}
+    return parse_duration(playable.get("duration") or manifest.get("duration"))
+
+
+def stream_url_from_manifest(manifest: dict[str, Any]) -> str:
+    """
+    Return the audio url of a playback manifest.
+
+    :raises NrkApiError: If the episode is not playable, is geo blocked, or the
+        manifest carries no usable asset.
+    """
+    playability = manifest.get("playability")
+    if playability != "playable":
+        availability = manifest.get("availability") or {}
+        if availability.get("isGeoBlocked"):
+            raise NrkApiError("This episode is only available to listeners in Norway")
+        reason = (manifest.get("nonPlayable") or {}).get("reason") or playability or "unknown"
+        raise NrkApiError(f"NRK reports this episode as not playable ({reason})")
+    for asset in (manifest.get("playable") or {}).get("assets") or []:
+        # NRK podcasts are unencrypted MP3; anything else is not ours to decode
+        if asset.get("encrypted"):
+            continue
+        if url := asset.get("url"):
+            return str(url)
+    raise NrkApiError("NRK returned no playable audio for this episode")

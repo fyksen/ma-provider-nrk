@@ -1,0 +1,12 @@
+{
+  "type": "music",
+  "domain": "nrk_radio",
+  "name": "NRK Radio",
+  "description": "Stream podcasts from NRK, the Norwegian public broadcaster.",
+  "codeowners": ["@fyksen"],
+  "stage": "beta",
+  "requirements": [],
+  "documentation": "https://radio.nrk.no/podkast",
+  "multi_instance": false,
+  "icon": "mdi-podcast"
+}

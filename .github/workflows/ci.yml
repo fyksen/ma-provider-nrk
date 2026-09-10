@@ -1,0 +1,39 @@
+name: CI
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+  schedule:
+    # NRK can change its API without warning; a weekly run surfaces that before users do
+    - cron: "0 6 * * 1"
+  workflow_dispatch:
+
+jobs:
+  lint:
+    name: Lint
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.13"
+      - run: pip install ruff==0.16.6
+      - name: ruff check
+        run: ruff check --no-fix .
+      - name: ruff format
+        run: ruff format --check .
+
+  test:
+    name: Tests (live NRK API)
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.13"
+      - run: pip install aiohttp music-assistant-models
+      - name: API client
+        run: python tests/test_api.py
+      - name: Provider parsers
+        run: python tests/test_provider.py
