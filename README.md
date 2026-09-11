@@ -21,10 +21,72 @@ plain MP3 files, so Music Assistant streams them directly.
 
 ## Install
 
-Music Assistant loads providers only from inside its own package directory, so
-installing means getting `nrk_radio/` to `music_assistant/providers/nrk_radio`. The
-path contains the image's Python version, which changes between releases — the
-included script finds it for you.
+Music Assistant only loads providers from inside its own package directory, so
+installing means getting `nrk_radio/` to `music_assistant/providers/nrk_radio`. How you
+do that depends on how you run the server.
+
+### Standalone Docker Compose — prebuilt image (easiest)
+
+A build of the upstream server image with this provider already inside. Swap your
+image and you are done; it survives restarts, recreation and `docker compose pull`.
+
+```yaml
+services:
+  music-assistant-server:
+    image: ghcr.io/fyksen/ma-provider-nrk-radio:latest
+    # ...keep your existing volumes, network_mode, devices and environment
+```
+
+Then `docker compose up -d`.
+
+`:latest` tracks the upstream stable release and `:beta` the beta channel; both
+rebuild daily. To pin a deployment, use a `:latest-<run_id>` tag, or an
+`@sha256:` digest if you want a guaranteed-immutable reference.
+
+### Home Assistant OS / Supervised (add-on)
+
+The Supervisor owns the add-on's container definition, so there is no way to add a
+bind mount and nothing you put in `/config` is on the provider search path. The files
+have to be copied *inside* the container.
+
+You need a shell with **host Docker access**: the **Advanced SSH & Web Terminal**
+community add-on with **Protection mode off**. The official *Terminal & SSH* add-on is
+sandboxed and cannot reach Docker — the script says so and stops.
+
+```bash
+curl -fsSL https://raw.githubusercontent.com/fyksen/ma-provider-nrk-radio/main/scripts/install_provider.sh | sh
+```
+
+It finds the Music Assistant container (the Supervisor renamed its prefix from
+`addon_` to `app_`, so both are matched), detects the interpreter version, copies the
+provider in and restarts the container.
+
+Re-run it to upgrade. Through a pipe, flags need the `sh -s --` separator — plain
+`| sh --force` makes the shell parse `--force` as its own option and fail:
+
+```bash
+curl -fsSL https://raw.githubusercontent.com/fyksen/ma-provider-nrk-radio/main/scripts/install_provider.sh | sh -s -- --force
+```
+
+> [!IMPORTANT]
+> This lives in the container's writable layer, so it is lost whenever the container
+> is **recreated** — an add-on update, or restarting the add-on from the Home
+> Assistant UI. Re-run the script after those. A plain `docker restart <container>`
+> preserves it.
+
+| Flag | Effect |
+| --- | --- |
+| `--container NAME` | Target a specific container instead of autodetecting |
+| `--source DIR` | Install from a local checkout instead of downloading |
+| `--repo-owner OWNER` | Download from your own fork |
+| `--branch REF` | Download a specific branch or tag |
+| `--force` | Overwrite without asking |
+| `--no-restart` | Copy only, leave the container alone |
+
+### Standalone Docker Compose — bind mount (for development)
+
+Mounting the working tree means edits land with a restart, which is what you want
+while changing the provider.
 
 ```bash
 git clone https://github.com/fyksen/ma-provider-nrk-radio.git
@@ -41,29 +103,23 @@ services:
       - /path/to/ma-provider-nrk-radio/nrk_radio:/app/venv/lib/python3.14/site-packages/music_assistant/providers/nrk_radio:ro
 ```
 
-Add it to your `compose.yml`, then:
-
-```bash
-docker compose up -d
-```
-
-Finally, in Music Assistant go to **Settings → Music Providers → Add Provider →
-NRK Radio**. The only setting is an optional cap on episodes fetched per podcast
-(0 = all, most recent kept), useful for series with hundreds of episodes.
-
-### Other install options
+Add it to your `compose.yml`, then `docker compose up -d`.
 
 | Command | What it does |
 | --- | --- |
-| `./install.sh` | Print the bind-mount line for a running container (recommended) |
-| `./install.sh --copy` | Copy straight into the running container — quick to try, but lost when the container is recreated |
+| `./install.sh` | Print the bind-mount line for a running container |
+| `./install.sh --copy` | Copy straight into the running container — lost when it is recreated |
 | `./install.sh --venv <path>` | Install into a source checkout or venv |
 
 Set `MA_CONTAINER=<name>` if your container isn't called `music-assistant-server`.
+Re-run after a major Music Assistant upgrade to check the path still matches — a
+Python version bump changes it, and the mount would silently land somewhere unscanned.
 
-Re-run `./install.sh` after a major Music Assistant upgrade to check the path still
-matches — a Python version bump in the image changes it, and the mount would silently
-land in the wrong place.
+### Finally
+
+In Music Assistant go to **Settings → Music Providers → Add Provider → NRK Radio**.
+The only setting is an optional cap on episodes fetched per podcast (0 = all, most
+recent kept), useful for series with hundreds of episodes.
 
 ## Notes and limitations
 
