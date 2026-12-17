@@ -1,9 +1,13 @@
 __pycache__/
-*.py[cod]
+*.py[co]
 .venv/
-venv/
-*.egg-info/
-
+.mypy_cache/
+.pytest_cache/
+.ruff_cache/
+.coverage
+# the data of the server that `scripts/run.sh` starts
+.data/
 # reverse-engineering scratch, not part of the provider
 *.xapk
 *.apk
+.DS_Store

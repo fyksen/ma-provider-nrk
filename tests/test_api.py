@@ -1,146 +1,159 @@
-"""End-to-end exercise of nrk_radio/api.py against the live psapi."""
+"""
+End-to-end exercise of nrk_radio/api.py against the live psapi.
 
-import asyncio
-import sys
-from pathlib import Path
+The requests go through the same throttler the provider uses, at its own pace.
+"""
+
+from collections.abc import AsyncGenerator
 
 import aiohttp
+import pytest
+from aiohttp import ClientSession
 
-sys.path.insert(0, str(Path(__file__).resolve().parent.parent / "nrk_radio"))
-import api  # noqa: E402
+from music_assistant.helpers.throttle_retry import ThrottlerManager
+from nrk_radio.api import (
+    CATEGORIES,
+    NrkApi,
+    NrkApiError,
+    NrkNotFoundError,
+    image_urls,
+    make_episode_id,
+    make_podcast_id,
+    parse_duration,
+    split_episode_id,
+    split_podcast_id,
+    stream_url_from_manifest,
+)
 
-FAILS = []
-
-
-def check(label, cond, detail=""):
-    print(f"  {'PASS' if cond else 'FAIL'}  {label}  {detail}")
-    if not cond:
-        FAILS.append(label)
-
-
-def test_pure():
-    print("\n== pure parsers ==")
-    check("duration PT35M53S", api.parse_duration("PT35M53S") == 2153)
-    check("duration PT1H2M3S", api.parse_duration("PT1H2M3S") == 3723)
-    check("duration PT0S", api.parse_duration("PT0S") == 0)
-    check("duration None", api.parse_duration(None) == 0)
-    check("duration junk", api.parse_duration("banana") == 0)
-    check("duration fractional", api.parse_duration("PT1M2.5S") == 62)
-
-    pid = api.make_podcast_id("krimrommet")
-    check("podcast id plain", api.split_podcast_id(pid) == ("krimrommet", None), pid)
-    pid2 = api.make_podcast_id("krig_og_fred", "11-september")
-    check(
-        "podcast id season",
-        api.split_podcast_id(pid2) == ("krig_og_fred", "11-september"),
-        pid2,
-    )
-    eid = api.make_episode_id(pid2, "l_abc")
-    check("episode id round-trip", api.split_episode_id(eid) == (pid2, "l_abc"), eid)
-    eid1 = api.make_episode_id(pid, "l_xyz")
-    check("episode id plain round-trip", api.split_episode_id(eid1) == (pid, "l_xyz"), eid1)
-
-    check(
-        "image_urls widest first",
-        api.image_urls([{"uri": "a", "width": 300}, {"uri": "b", "width": 900}]) == ["b", "a"],
-    )
-    check("image_urls url key", api.image_urls([{"url": "c", "width": 1}]) == ["c"])
-    check("image_urls empty", api.image_urls(None) == [])
-
-    check(
-        "manifest geoblock raises",
-        _raises(
-            api.stream_url_from_manifest,
-            {"playability": "nonPlayable", "availability": {"isGeoBlocked": True}},
-        ),
-    )
-    check(
-        "manifest skips encrypted",
-        _raises(
-            api.stream_url_from_manifest,
-            {"playability": "playable", "playable": {"assets": [{"url": "x", "encrypted": True}]}},
-        ),
-    )
+THROTTLE_PACE = 2  # requests per second, as in NrkRadioProvider.handle_async_init
 
 
-def _raises(fn, arg):
-    try:
-        fn(arg)
-    except api.NrkApiError:
-        return True
-    return False
+@pytest.fixture
+async def session() -> AsyncGenerator[ClientSession]:
+    """Give the tests an aiohttp session, closed with the test."""
+    async with aiohttp.ClientSession() as client:
+        yield client
 
 
-async def test_live():
-    async with aiohttp.ClientSession() as session:
-        nrk = api.NrkApi(session)
-
-        print("\n== catalog ==")
-        cat = await nrk.catalog("podcast")
-        series = cat.get("series") or []
-        check("podcast catalog non-empty", len(series) > 100, f"{len(series)} series")
-        check("catalog has letters", bool(cat.get("letters")))
-
-        print("\n== every category resolves ==")
-        for cid, title in api.CATEGORIES:
-            data = await nrk.catalog(cid, take=1)
-            ok = (data.get("totalCount") or 0) > 0
-            check(
-                f"category {cid}", ok, f"total={data.get('totalCount')} title={data.get('title')}"
-            )
-
-        print("\n== letter filter ==")
-        k = await nrk.catalog("podcast", letter="K", take=5)
-        check("letter K", len(k.get("series") or []) > 0, f"total={k.get('totalCount')}")
-
-        print("\n== search ==")
-        res = await nrk.search("krimrommet", take=5)
-        hits = res.get("results", {}).get("series", {}).get("results") or []
-        check("search finds series", any(h.get("seriesId") == "krimrommet" for h in hits))
-
-        print("\n== standard series ==")
-        await _exercise(nrk, "krimrommet", None)
-
-        print("\n== custom season (umbrella) ==")
-        await _exercise(nrk, "krig_og_fred", "11-september")
-
-        print("\n== not found handling ==")
-        try:
-            await nrk.series("this_series_does_not_exist_xyz")
-            check("404 raises NrkNotFoundError", False)
-        except api.NrkNotFoundError:
-            check("404 raises NrkNotFoundError", True)
+@pytest.fixture
+def nrk(session: ClientSession) -> NrkApi:
+    """Give the tests an API client at the provider's own pace."""
+    return NrkApi(session, ThrottlerManager(rate_limit=THROTTLE_PACE, period=1))
 
 
-async def _exercise(nrk, series_id, season_id):
+# --- pure parsers ------------------------------------------------------------
+
+
+def test_parse_duration() -> None:
+    """ISO-8601 durations parse to whole seconds, junk to 0."""
+    assert parse_duration("PT35M53S") == 2153
+    assert parse_duration("PT1H2M3S") == 3723
+    assert parse_duration("PT0S") == 0
+    assert parse_duration(None) == 0
+    assert parse_duration("banana") == 0
+    assert parse_duration("PT1M2.5S") == 62
+
+
+def test_item_id_roundtrip() -> None:
+    """Podcast and episode ids round-trip, with and without a season."""
+    plain = make_podcast_id("krimrommet")
+    assert split_podcast_id(plain) == ("krimrommet", None)
+
+    season = make_podcast_id("krig_og_fred", "11-september")
+    assert split_podcast_id(season) == ("krig_og_fred", "11-september")
+
+    assert split_episode_id(make_episode_id(season, "l_abc")) == (season, "l_abc")
+    assert split_episode_id(make_episode_id(plain, "l_xyz")) == (plain, "l_xyz")
+
+
+def test_image_urls() -> None:
+    """Image urls come back widest first, from either key psapi spells them with."""
+    assert image_urls([{"uri": "a", "width": 300}, {"uri": "b", "width": 900}]) == ["b", "a"]
+    assert image_urls([{"url": "c", "width": 1}]) == ["c"]
+    assert image_urls(None) == []
+
+
+def test_manifest_parsers() -> None:
+    """A geo-blocked or all-encrypted manifest refuses to hand out a stream url."""
+    geoblocked = {"playability": "nonPlayable", "availability": {"isGeoBlocked": True}}
+    with pytest.raises(NrkApiError, match="only available to listeners in Norway"):
+        stream_url_from_manifest(geoblocked)
+
+    encrypted = {
+        "playability": "playable",
+        "playable": {"assets": [{"url": "x", "encrypted": True}]},
+    }
+    with pytest.raises(NrkApiError, match="no playable audio"):
+        stream_url_from_manifest(encrypted)
+
+
+# --- live psapi --------------------------------------------------------------
+
+
+async def test_catalog(nrk: NrkApi) -> None:
+    """The main podcast catalogue answers with series and letter counts."""
+    data = await nrk.catalog("podcast")
+    assert len(data.get("series") or []) > 100
+    assert data.get("letters")
+
+
+async def test_every_category_resolves(nrk: NrkApi) -> None:
+    """Every category of CATEGORIES answers with a non-empty catalogue."""
+    for category_id, _title in CATEGORIES:
+        data = await nrk.catalog(category_id, take=1)
+        assert (data.get("totalCount") or 0) > 0, category_id
+
+
+async def test_letter_filter(nrk: NrkApi) -> None:
+    """A letter restricts the catalogue to series whose title starts with it."""
+    data = await nrk.catalog("podcast", letter="K", take=5)
+    assert len(data.get("series") or []) > 0
+
+
+async def test_search(nrk: NrkApi) -> None:
+    """Search finds the series it is asked for."""
+    data = await nrk.search("krimrommet", take=5)
+    hits = data.get("results", {}).get("series", {}).get("results") or []
+    assert any(hit.get("seriesId") == "krimrommet" for hit in hits)
+
+
+async def test_standard_series(nrk: NrkApi, session: ClientSession) -> None:
+    """A series resolves with episodes, and its newest episode streams as MP3."""
+    await _exercise(nrk, session, "krimrommet", None)
+
+
+async def test_custom_season(nrk: NrkApi, session: ClientSession) -> None:
+    """A custom season of an umbrella series stands on its own, like the app shows it."""
+    await _exercise(nrk, session, "krig_og_fred", "11-september")
+
+
+async def test_not_found(nrk: NrkApi) -> None:
+    """An unknown series raises the error the provider maps to MediaNotFoundError."""
+    with pytest.raises(NrkNotFoundError):
+        await nrk.series("this_series_does_not_exist_xyz")
+
+
+async def _exercise(
+    nrk: NrkApi, session: ClientSession, series_id: str, season_id: str | None
+) -> None:
+    """Resolve a series or season, list its episodes and stream the newest one."""
     data = await nrk.series(series_id, season_id)
     source = data.get("series") or data
     titles = source.get("titles") or {}
-    check("series has title", bool(titles.get("title")), titles.get("title"))
-    check("series has images", bool(api.image_urls(source.get("squareImage"))))
+    assert titles.get("title")
+    assert image_urls(source.get("squareImage"))
 
     episodes = await nrk.episodes(series_id, season_id)
-    check("episodes returned", len(episodes) > 0, f"{len(episodes)} episodes")
-    check("episodes unique", len({e["episodeId"] for e in episodes}) == len(episodes))
-    check("all have duration", all(api.parse_duration(e.get("duration")) > 0 for e in episodes))
-    check("all have date", all(e.get("date") for e in episodes))
+    assert episodes
+    assert len({episode["episodeId"] for episode in episodes}) == len(episodes)
+    assert all(parse_duration(episode.get("duration")) > 0 for episode in episodes)
+    assert all(episode.get("date") for episode in episodes)
 
-    ep = episodes[0]
-    manifest = await nrk.manifest(ep["episodeId"])
-    url = api.stream_url_from_manifest(manifest)
-    check("stream url resolved", url.startswith("https://"), url[:90])
+    manifest = await nrk.manifest(episodes[0]["episodeId"])
+    url = stream_url_from_manifest(manifest)
+    assert url.startswith("https://")
 
-    async with nrk.session.get(url, headers={"Range": "bytes=0-2047"}) as resp:
-        body = await resp.read()
-    check("stream fetchable", resp.status in (200, 206), f"HTTP {resp.status} {len(body)}B")
-    check("looks like mp3", body[:3] in (b"ID3", b"\xff\xfb", b"\xff\xf3"), repr(body[:3]))
-
-
-async def main():
-    test_pure()
-    await test_live()
-    print("\n" + ("ALL PASSED" if not FAILS else f"FAILURES: {FAILS}"))
-    return 1 if FAILS else 0
-
-
-sys.exit(asyncio.run(main()))
+    async with session.get(url, headers={"Range": "bytes=0-2047"}) as response:
+        body = await response.read()
+        assert response.status in (200, 206)
+        assert body[:3] in (b"ID3", b"\xff\xfb", b"\xff\xf3"), body[:3]

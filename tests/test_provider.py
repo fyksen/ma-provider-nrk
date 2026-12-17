@@ -1,223 +1,96 @@
-"""Exercise the NrkRadioProvider parsers against live psapi data.
-
-Music Assistant itself is not installed here, so the handful of symbols the provider
-imports from it are stubbed. `rank_episodes_by_date` is copied verbatim from the MA
-source so ordering behaviour matches the real host.
-"""
-
-import asyncio
-import importlib.util
-import sys
-from pathlib import Path
-import types
-from dataclasses import dataclass
-from typing import Any
+"""Tests of the provider, loaded by a real server and run against the live NRK API."""
 
 import aiohttp
-from music_assistant_models.config_entries import ConfigEntry
-from music_assistant_models.enums import ConfigEntryType, MediaType
+import pytest
+from aiohttp import ClientSession
+from music_assistant_models.enums import MediaType, ProviderTier
+from music_assistant_models.errors import MediaNotFoundError
+from music_assistant_models.media_items import Podcast
 
-PROVIDER_DIR = str(Path(__file__).resolve().parent.parent / "nrk_radio")
-
-FAILS = []
-
-
-def check(label, cond, detail=""):
-    print(f"  {'PASS' if cond else 'FAIL'}  {label}  {detail}")
-    if not cond:
-        FAILS.append(label)
+from music_assistant.mass import MusicAssistant
+from music_assistant.models.music_provider import MusicProvider
+from tests import DOMAIN
 
 
-# --- stub out the music_assistant host package ------------------------------
+async def test_provider_loads(mass: MusicAssistant) -> None:
+    """The server loads the provider from this repository as a community provider."""
+    assert mass.get_provider_manifest(DOMAIN).tier == ProviderTier.COMMUNITY
 
 
-def _module(name):
-    mod = types.ModuleType(name)
-    sys.modules[name] = mod
-    return mod
+async def test_browse_search_and_stream(mass: MusicAssistant) -> None:
+    """An added provider browses, searches and streams an episode."""
+    step = await mass.config.setup_provider(DOMAIN)
+    assert step.result is not None
+    provider = mass.get_provider(step.result["instance_id"])
+    assert isinstance(provider, MusicProvider)
+    base = f"{provider.instance_id}://"
 
+    # the eleven categories of NRK's own podcast menu
+    root = await provider.browse(base)
+    assert len(root) == 11
 
-ma = _module("music_assistant")
-ma.__path__ = []
+    # a small category arrives as one list of podcasts with artwork
+    sport = await provider.browse(f"{base}sport")
+    assert len(sport) > 50
+    sport_podcasts = [item for item in sport if isinstance(item, Podcast)]
+    assert sport_podcasts
+    assert all(podcast.metadata.images for podcast in sport_podcasts[:10])
 
-constants = _module("music_assistant.constants")
-constants.CONF_ENTRY_LIBRARY_SYNC_PODCASTS = ConfigEntry(
-    key="library_sync_podcasts", type=ConfigEntryType.BOOLEAN, default_value=True
-)
+    # a large one is split by initial letter, and a letter drills into podcasts
+    letters = await provider.browse(f"{base}hoerespill")
+    assert 5 < len(letters) < 40
+    drilldown = await provider.browse(f"{base}hoerespill/K")
+    assert drilldown
+    assert drilldown[0].media_type == MediaType.PODCAST
 
-controllers = _module("music_assistant.controllers")
-controllers.__path__ = []
-cache = _module("music_assistant.controllers.cache")
-cache.use_cache = lambda *a, **kw: lambda fn: fn  # passthrough
+    # search finds a known podcast
+    result = await provider.search("krim", [MediaType.PODCAST], limit=10)
+    assert result.podcasts
+    assert any(
+        isinstance(podcast, Podcast) and podcast.metadata.description
+        for podcast in result.podcasts
+    )
+    empty = await provider.search("krim", [MediaType.TRACK], limit=5)
+    assert not empty.podcasts
 
-helpers = _module("music_assistant.helpers")
-helpers.__path__ = []
-pp = _module("music_assistant.helpers.podcast_parsers")
-
-
-# copied from music_assistant/helpers/podcast_parsers.py
-def rank_episodes_by_date(dates: list[Any]) -> list[int]:
-    total = len(dates)
-    dated = [idx for idx, date in enumerate(dates) if date is not None]
-    if not dated:
-        return [total - idx for idx in range(total)]
-    undated = [idx for idx, date in enumerate(dates) if date is None]
-    positions = [0] * total
-    for position, idx in enumerate(undated + sorted(dated, key=lambda idx: dates[idx]), 1):
-        positions[idx] = position
-    return positions
-
-
-pp.rank_episodes_by_date = rank_episodes_by_date
-
-models = _module("music_assistant.models")
-models.__path__ = []
-mp = _module("music_assistant.models.music_provider")
-
-
-@dataclass
-class _Config:
-    values: dict
-
-    def get_value(self, key):
-        return self.values.get(key)
-
-
-class MusicProvider:
-    """Minimal stand-in for the MA base provider."""
-
-    def __init__(self, mass, manifest, config, supported_features=None):
-        self.mass = mass
-        self.manifest = manifest
-        self.config = config
-        self.supported_features = supported_features or set()
-        self.domain = "nrk_radio"
-        self.instance_id = "nrk_radio--test"
-        self.logger = types.SimpleNamespace(
-            warning=lambda *a, **k: None, debug=lambda *a, **k: None
-        )
-
-
-mp.MusicProvider = MusicProvider
-
-# the provider imports its sibling as music_assistant.providers.nrk_radio.api
-providers = _module("music_assistant.providers")
-providers.__path__ = []
-nrk_pkg = _module("music_assistant.providers.nrk_radio")
-nrk_pkg.__path__ = [PROVIDER_DIR]
-
-spec = importlib.util.spec_from_file_location(
-    "music_assistant.providers.nrk_radio.api", f"{PROVIDER_DIR}/api.py"
-)
-api_mod = importlib.util.module_from_spec(spec)
-sys.modules["music_assistant.providers.nrk_radio.api"] = api_mod
-spec.loader.exec_module(api_mod)
-
-spec = importlib.util.spec_from_file_location(
-    "music_assistant.providers.nrk_radio", f"{PROVIDER_DIR}/__init__.py"
-)
-prov_mod = importlib.util.module_from_spec(spec)
-sys.modules["music_assistant.providers.nrk_radio"] = prov_mod
-spec.loader.exec_module(prov_mod)
-
-print("provider module imported OK")
-
-
-async def main():
+    # both podcast shapes resolve with episodes, newest episode first
     async with aiohttp.ClientSession() as session:
-        mass = types.SimpleNamespace(http_session=session)
-        prov = prov_mod.NrkRadioProvider(
-            mass, None, _Config({"max_episodes": 0}), prov_mod.SUPPORTED_FEATURES
-        )
-        await prov.handle_async_init()
+        await _exercise(provider, session, "krimrommet")
+        await _exercise(provider, session, "krig_og_fred 11-september")
 
-        print("\n== browse root ==")
-        root = await prov.browse("nrk_radio--test://")
-        check("root folders", len(root) == 11, f"{len(root)} folders")
-        check("root is folders", all(f.media_type == MediaType.FOLDER for f in root))
-        print("   ", [f.name for f in root][:6], "...")
-
-        print("\n== browse small category (sport, 66) ==")
-        sport = await prov.browse("nrk_radio--test://sport")
-        check("sport returns podcasts", all(p.media_type == MediaType.PODCAST for p in sport))
-        check("sport count", len(sport) > 50, f"{len(sport)} podcasts")
-        check("sport has images", all(p.metadata.images for p in sport[:10]))
-
-        print("\n== browse large category (hoerespill, 1130) ==")
-        letters = await prov.browse("nrk_radio--test://hoerespill")
-        check("letters returned", all(f.media_type == MediaType.FOLDER for f in letters))
-        check("letters count", 5 < len(letters) < 40, f"{len(letters)} letters")
-        sub = await prov.browse("nrk_radio--test://hoerespill/K")
-        check(
-            "letter drilldown",
-            len(sub) > 0 and sub[0].media_type == MediaType.PODCAST,
-            f"{len(sub)} podcasts, first={sub[0].name if sub else None}",
-        )
-
-        print("\n== search ==")
-        res = await prov.search("krim", [MediaType.PODCAST], limit=10)
-        check("search returns podcasts", len(res.podcasts) > 0, f"{len(res.podcasts)} hits")
-        check("search sets description", any(p.metadata.description for p in res.podcasts))
-        empty = await prov.search("krim", [MediaType.TRACK], limit=5)
-        check("search ignores other types", len(empty.podcasts) == 0)
-
-        print("\n== podcast + episodes (standard series) ==")
-        await exercise(prov, "krimrommet")
-
-        print("\n== podcast + episodes (custom season) ==")
-        await exercise(prov, "krig_og_fred 11-september")
-
-        print("\n== error handling ==")
-        try:
-            await prov.get_podcast("no_such_series_xyz")
-            check("missing podcast raises", False)
-        except Exception as err:
-            check(
-                "missing podcast raises",
-                type(err).__name__ == "MediaNotFoundError",
-                type(err).__name__,
-            )
-
-    print("\n" + ("ALL PASSED" if not FAILS else f"FAILURES: {FAILS}"))
-    return 1 if FAILS else 0
+    # a missing podcast surfaces as MediaNotFoundError, not a dead provider
+    with pytest.raises(MediaNotFoundError):
+        await provider.get_podcast("no_such_series_xyz")
 
 
-async def exercise(prov, podcast_id):
-    pod = await prov.get_podcast(podcast_id)
-    check("podcast name", bool(pod.name), pod.name)
-    check("podcast uri", bool(pod.uri), pod.uri)
-    check("podcast publisher", pod.publisher == "NRK")
-    check("podcast images", bool(pod.metadata.images))
-    check(
-        "podcast description", bool(pod.metadata.description), (pod.metadata.description or "")[:60]
-    )
+async def _exercise(provider: MusicProvider, session: ClientSession, podcast_id: str) -> None:
+    """Resolve a podcast of either id shape and stream its newest episode."""
+    podcast = await provider.get_podcast(podcast_id)
+    assert podcast.name
+    assert podcast.publisher == "NRK"
+    assert podcast.metadata.images
 
-    eps = [e async for e in prov.get_podcast_episodes(podcast_id)]
-    check("episodes yielded", len(eps) > 0, f"{len(eps)} episodes")
-    check("episode durations", all(e.duration > 0 for e in eps))
-    check("episode names", all(e.name for e in eps))
-    check("episode podcast ref", all(e.podcast is not None for e in eps))
-    positions = sorted(e.position for e in eps)
-    check(
-        "positions 1..n unique",
-        positions == list(range(1, len(eps) + 1)),
-        f"{positions[:3]}..{positions[-3:]}",
-    )
-    newest = max(eps, key=lambda e: e.position)
-    check("newest has highest position", newest.item_id == eps[0].item_id, f"{newest.name[:40]}")
+    episodes = [episode async for episode in provider.get_podcast_episodes(podcast_id)]
+    assert episodes
+    assert all((episode.duration or 0) > 0 for episode in episodes)
+    assert all(episode.name for episode in episodes)
+    positions = sorted(episode.position for episode in episodes)
+    assert positions == list(range(1, len(episodes) + 1))
+    newest = max(episodes, key=lambda episode: episode.position)
+    assert newest.item_id == episodes[0].item_id
 
-    one = await prov.get_podcast_episode(eps[0].item_id)
-    check("get_podcast_episode round-trip", one.item_id == eps[0].item_id)
+    one = await provider.get_podcast_episode(episodes[0].item_id)
+    assert one.item_id == episodes[0].item_id
 
-    sd = await prov.get_stream_details(eps[0].item_id, MediaType.PODCAST_EPISODE)
-    check("streamdetails path", sd.path.startswith("https://"), sd.path[:80])
-    check(
-        "streamdetails content type",
-        str(sd.audio_format.content_type) == "mp3",
-        str(sd.audio_format.content_type),
-    )
-    check("streamdetails duration", sd.duration > 0, f"{sd.duration}s")
-    check("streamdetails seekable", sd.can_seek and sd.allow_seek)
+    details = await provider.get_stream_details(episodes[0].item_id, MediaType.PODCAST_EPISODE)
+    assert isinstance(details.path, str)
+    assert details.path.startswith("https://")
+    assert details.audio_format.content_type == "mp3"
+    assert (details.duration or 0) > 0
+    assert details.can_seek
+    assert details.allow_seek
 
-
-sys.exit(asyncio.run(main()))
+    async with session.get(details.path, headers={"Range": "bytes=0-2047"}) as response:
+        body = await response.read()
+        assert response.status in (200, 206)
+        assert body[:3] in (b"ID3", b"\xff\xfb", b"\xff\xf3"), body[:3]

@@ -7,11 +7,20 @@ the podcast catalog; episodes are served as plain, unencrypted MP3 files.
 
 from __future__ import annotations
 
+import logging
 import re
 from typing import TYPE_CHECKING, Any
 
+from music_assistant_models.errors import RateLimited
+
+from music_assistant.helpers.throttle_retry import parse_retry_after, throttle_with_retries
+
 if TYPE_CHECKING:
     from aiohttp import ClientSession
+
+    from music_assistant.helpers.throttle_retry import ThrottlerManager
+
+LOGGER = logging.getLogger(__name__)
 
 PSAPI_BASE = "https://psapi.nrk.no"
 
@@ -48,16 +57,26 @@ class NrkNotFoundError(NrkApiError):
 class NrkApi:
     """Minimal async wrapper around the psapi endpoints this provider needs."""
 
-    def __init__(self, session: ClientSession) -> None:
-        """Initialize with the (shared) aiohttp session to use."""
-        self.session = session
+    def __init__(self, session: ClientSession, throttler: ThrottlerManager) -> None:
+        """
+        Initialize with the (shared) aiohttp session and throttler to use.
 
-    async def get(self, path: str, **params: Any) -> dict[str, Any]:
+        :param session: The aiohttp session the provider shares with the server.
+        :param throttler: The provider's throttler, which every request goes through.
+        """
+        self.session = session
+        self.throttler = throttler
+        self.logger = LOGGER
+
+    @throttle_with_retries
+    async def get(self, /, path: str, **params: Any) -> dict[str, Any]:
         """
         GET a psapi path and return the decoded JSON object.
 
         :param path: Path relative to the psapi root, leading slash included.
         :param params: Query parameters; entries with a None value are dropped.
+        :raises RateLimited: When psapi asks us to slow down, so the throttler
+            honours the wait it asks for.
         """
         query = {key: str(val) for key, val in params.items() if val is not None}
         async with self.session.get(
@@ -65,6 +84,11 @@ class NrkApi:
             params=query,
             headers={"accept": "application/json"},
         ) as response:
+            if response.status == 429:
+                raise RateLimited(
+                    f"psapi rate limited {path}",
+                    backoff_time=parse_retry_after(response.headers.get("Retry-After")),
+                )
             if response.status == 404:
                 raise NrkNotFoundError(f"psapi has no {path}")
             if response.status != 200:

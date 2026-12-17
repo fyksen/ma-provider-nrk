@@ -37,8 +37,10 @@ from music_assistant_models.streamdetails import StreamDetails
 from music_assistant.constants import CONF_ENTRY_LIBRARY_SYNC_PODCASTS
 from music_assistant.controllers.cache import use_cache
 from music_assistant.helpers.podcast_parsers import rank_episodes_by_date
+from music_assistant.helpers.throttle_retry import ThrottlerManager
 from music_assistant.models.music_provider import MusicProvider
-from music_assistant.providers.nrk_radio.api import (
+
+from .api import (
     CATEGORIES,
     CATEGORY_TITLES,
     NrkApi,
@@ -101,6 +103,7 @@ class NrkRadioProvider(MusicProvider):
     """Podcast provider for NRK Radio."""
 
     api: NrkApi
+    throttler: ThrottlerManager
 
     @property
     def is_streaming_provider(self) -> bool:
@@ -114,7 +117,9 @@ class NrkRadioProvider(MusicProvider):
 
     async def handle_async_init(self) -> None:
         """Handle async initialization of the provider."""
-        self.api = NrkApi(self.mass.http_session)
+        # psapi publishes no limit; stay at a gentle pace for a public broadcaster
+        self.throttler = ThrottlerManager(rate_limit=2, period=1)
+        self.api = NrkApi(self.mass.http_session, self.throttler)
         self.max_episodes = int(str(self.config.get_value(CONF_MAX_EPISODES) or 0))
 
     async def get_config_entries(self) -> tuple[ConfigEntry, ...]:
@@ -267,18 +272,21 @@ class NrkRadioProvider(MusicProvider):
     ) -> list[MediaItemType | BrowseFolder]:
         """Return the podcasts of a category, split by initial letter when it is large."""
         data = await self._get_catalog(category, letter)
-        if letter is None and (data.get("totalCount") or 0) > LETTER_BROWSE_THRESHOLD:
-            if letters := data.get("letters"):
-                return [
-                    BrowseFolder(
-                        item_id=f"{category}-{entry['letter']}",
-                        provider=self.instance_id,
-                        path=f"{self.instance_id}://{category}/{entry['letter']}",
-                        name=str(entry["letter"]),
-                    )
-                    for entry in letters
-                    if entry.get("count")
-                ]
+        if (
+            letter is None
+            and (data.get("totalCount") or 0) > LETTER_BROWSE_THRESHOLD
+            and (letters := data.get("letters"))
+        ):
+            return [
+                BrowseFolder(
+                    item_id=f"{category}-{entry['letter']}",
+                    provider=self.instance_id,
+                    path=f"{self.instance_id}://{category}/{entry['letter']}",
+                    name=str(entry["letter"]),
+                )
+                for entry in letters
+                if entry.get("count")
+            ]
         return [self._parse_catalog_entry(entry) for entry in data.get("series") or []]
 
     # --- cached psapi calls -------------------------------------------------
@@ -378,9 +386,8 @@ class NrkRadioProvider(MusicProvider):
         podcast.metadata.images = self._images(
             source.get("squareImage"), source.get("image"), source.get("posterImage")
         )
-        if category := source.get("category"):
-            if name := category.get("name"):
-                podcast.metadata.genres = {name}
+        if (category := source.get("category")) and (name := category.get("name")):
+            podcast.metadata.genres = {name}
         return podcast
 
     def _parse_episode(
