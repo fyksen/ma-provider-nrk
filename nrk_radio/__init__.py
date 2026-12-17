@@ -117,8 +117,9 @@ class NrkRadioProvider(MusicProvider):
 
     async def handle_async_init(self) -> None:
         """Handle async initialization of the provider."""
-        # psapi publishes no limit; stay at a gentle pace for a public broadcaster
-        self.throttler = ThrottlerManager(rate_limit=2, period=1)
+        # psapi publishes no limit; it serves NRK's own national apps and answers a
+        # ~10 requests/s walk without a single 429, so pace politely but briskly
+        self.throttler = ThrottlerManager(rate_limit=10, period=1)
         self.api = NrkApi(self.mass.http_session, self.throttler)
         self.max_episodes = int(str(self.config.get_value(CONF_MAX_EPISODES) or 0))
 
@@ -307,7 +308,11 @@ class NrkRadioProvider(MusicProvider):
         self, series_id: str, season_id: str | None
     ) -> list[dict[str, Any]]:
         try:
-            episodes = await self.api.episodes(series_id, season_id)
+            # a cap stops the paging early: a long-running series holds thousands of
+            # episodes, and its oldest pages are not worth the walk
+            episodes = await self.api.episodes(
+                series_id, season_id, limit=self.max_episodes or None
+            )
         except NrkNotFoundError as err:
             raise MediaNotFoundError(f"Podcast not found: {series_id}") from err
         if self.max_episodes > 0:

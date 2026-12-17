@@ -34,7 +34,10 @@ and keeps it updated on its own; there is nothing to mount, copy or build. Updat
 a release here: the registry offers each new version to the channels it passes on.
 
 The only setting is an optional cap on episodes fetched per podcast (0 = all, most
-recent kept), useful for series with hundreds of episodes.
+recent kept), useful for series with hundreds of episodes. With a cap set the
+provider stops fetching as soon as it has that many, so a long-running series such
+as Dagsnytt 18 (3,700+ episodes) lists quickly; uncapped, its full catalogue takes
+a few seconds the first time and is then cached for six hours.
 
 ## Notes and limitations
 

@@ -121,14 +121,20 @@ class NrkApi:
         return await self.get(catalog_path(series_id, season_id))
 
     async def episodes(
-        self, series_id: str, season_id: str | None = None, page_size: int = 50
+        self,
+        series_id: str,
+        season_id: str | None = None,
+        page_size: int = 50,
+        limit: int | None = None,
     ) -> list[dict[str, Any]]:
         """
-        Return every episode of a series or custom season, newest first.
+        Return the episodes of a series or custom season, newest first.
 
         psapi pages these and reports no total, so follow the `next` link until it stops.
 
-        :param page_size: Episodes to request per call.
+        :param page_size: Episodes to request per call; psapi accepts at most 50.
+        :param limit: Stop once this many episodes are collected. The list is
+            newest first, so a cap keeps the most recent episodes.
         """
         path: str | None = f"{catalog_path(series_id, season_id)}/episodes"
         params: dict[str, Any] = {"page": 1, "pageSize": page_size}
@@ -141,6 +147,8 @@ class NrkApi:
             if not page:
                 break
             collected.extend(page)
+            if limit is not None and len(collected) >= limit:
+                break
             next_link = data.get("_links", {}).get("next", {}).get("href")
             # psapi's next link carries its own query string, and repeats itself once the
             # pages run out - guard against following it in circles
