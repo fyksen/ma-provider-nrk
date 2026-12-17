@@ -47,8 +47,7 @@ async def test_browse_search_and_stream(mass: MusicAssistant) -> None:
     result = await provider.search("krim", [MediaType.PODCAST], limit=10)
     assert result.podcasts
     assert any(
-        isinstance(podcast, Podcast) and podcast.metadata.description
-        for podcast in result.podcasts
+        isinstance(podcast, Podcast) and podcast.metadata.description for podcast in result.podcasts
     )
     empty = await provider.search("krim", [MediaType.TRACK], limit=5)
     assert not empty.podcasts
