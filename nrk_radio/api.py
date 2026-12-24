@@ -10,10 +10,13 @@ from __future__ import annotations
 import logging
 import re
 from typing import TYPE_CHECKING, Any
+from urllib.parse import quote
 
 from music_assistant_models.errors import RateLimited
 
 from music_assistant.helpers.throttle_retry import parse_retry_after, throttle_with_retries
+
+from .auth import NrkAuth
 
 if TYPE_CHECKING:
     from aiohttp import ClientSession
@@ -57,33 +60,66 @@ class NrkNotFoundError(NrkApiError):
 class NrkApi:
     """Minimal async wrapper around the psapi endpoints this provider needs."""
 
-    def __init__(self, session: ClientSession, throttler: ThrottlerManager) -> None:
+    def __init__(
+        self,
+        session: ClientSession,
+        throttler: ThrottlerManager,
+        auth: NrkAuth | None = None,
+    ) -> None:
         """
         Initialize with the (shared) aiohttp session and throttler to use.
 
         :param session: The aiohttp session the provider shares with the server.
         :param throttler: The provider's throttler, which every request goes through.
+        :param auth: Optional NRK account authentication for personalization calls.
         """
         self.session = session
         self.throttler = throttler
+        self.auth = auth
         self.logger = LOGGER
 
-    @throttle_with_retries
-    async def get(self, /, path: str, **params: Any) -> dict[str, Any]:
+    async def get(self, /, path: str, *, token: str | None = None, **params: Any) -> dict[str, Any]:
         """
         GET a psapi path and return the decoded JSON object.
 
         :param path: Path relative to the psapi root, leading slash included.
+        :param token: Optional NRK access token for account endpoints.
+        :param params: Query parameters; entries with a None value are dropped.
+        """
+        data = await self.request("GET", path, token=token, **params)
+        assert isinstance(data, dict)
+        return data
+
+    @throttle_with_retries
+    async def request(
+        self,
+        /,
+        method: str,
+        path: str,
+        *,
+        token: str | None = None,
+        body: dict[str, Any] | None = None,
+        **params: Any,
+    ) -> Any:
+        """
+        Call a psapi path and return the decoded JSON response, if any.
+
+        :param method: The HTTP method to use.
+        :param path: Path relative to the psapi root, leading slash included.
+        :param token: Optional NRK access token for account endpoints.
+        :param body: Optional JSON request body.
         :param params: Query parameters; entries with a None value are dropped.
         :raises RateLimited: When psapi asks us to slow down, so the throttler
             honours the wait it asks for.
         """
         query = {key: str(val) for key, val in params.items() if val is not None}
-        async with self.session.get(
-            f"{PSAPI_BASE}{path}",
-            params=query,
-            headers={"accept": "application/json"},
-        ) as response:
+        headers = {"accept": "application/json"}
+        if token:
+            headers["authorization"] = f"Bearer {token}"
+        kwargs: dict[str, Any] = {"params": query, "headers": headers}
+        if body is not None:
+            kwargs["json"] = body
+        async with self.session.request(method, f"{PSAPI_BASE}{path}", **kwargs) as response:
             if response.status == 429:
                 raise RateLimited(
                     f"psapi rate limited {path}",
@@ -91,10 +127,14 @@ class NrkApi:
                 )
             if response.status == 404:
                 raise NrkNotFoundError(f"psapi has no {path}")
+            if response.status in (401, 403):
+                msg = f"NRK rejected the account token (HTTP {response.status})"
+                raise NrkApiError(msg)
+            if response.status in (201, 202, 204):
+                return None
             if response.status != 200:
                 raise NrkApiError(f"psapi returned HTTP {response.status} for {path}")
-            data: dict[str, Any] = await response.json()
-            return data
+            return await response.json(content_type=None)
 
     async def catalog(
         self, category: str = "podcast", letter: str | None = None, take: int = MAX_TAKE
@@ -162,12 +202,168 @@ class NrkApi:
         """Return the playback manifest for a podcast episode."""
         return await self.get(f"/playback/manifest/podcast/{episode_id}")
 
+    # --- account endpoints ---------------------------------------------------
+
+    async def favourites(self, user_id: str, page_size: int = 100) -> dict[str, Any]:
+        """Return all of the user's NRK Radio favourites."""
+        token = await self._token()
+        path: str | None = f"/radio/userdata/{user_id}/favourites"
+        params: dict[str, Any] = {
+            "pageSize": page_size,
+            "favouriteType": "any",
+            "sortOrder": "descending",
+        }
+        collected: list[dict[str, Any]] = []
+        seen: set[str] = set()
+        while path:
+            data = await self.get(path, token=token, **params)
+            page = data.get("favourites") or []
+            if not page:
+                break
+            collected.extend(page)
+            next_link = data.get("_links", {}).get("next", {}).get("href")
+            if not next_link or next_link in seen:
+                break
+            seen.add(next_link)
+            path, params = next_link, {}
+        return {"favourites": collected}
+
+    async def favourite(self, user_id: str, series_id: str) -> dict[str, Any]:
+        """Return the user's favourite for a podcast series, if there is one."""
+        token = await self._token()
+        data = await self.get(
+            f"/radio/userdata/{user_id}/favourites/podcast/{series_id}",
+            token=token,
+        )
+        assert isinstance(data, dict)
+        return data
+
+    async def add_favourite(self, user_id: str, series_id: str) -> None:
+        """Mark a podcast series as a manual favourite."""
+        token = await self._token()
+        await self.request(
+            "PUT",
+            f"/radio/userdata/{user_id}/favourites/podcast/{series_id}",
+            token=token,
+            body={},
+        )
+
+    async def remove_favourite(self, user_id: str, series_id: str) -> None:
+        """Remove the user's favourite for a podcast series, if there is one."""
+        token = await self._token()
+        try:
+            favourite = await self.favourite(user_id, series_id)
+        except NrkNotFoundError:
+            return
+        favourite_id = _favourite_id(favourite)
+        if favourite_id is None:
+            return
+        await self.request(
+            "DELETE",
+            f"/radio/userdata/{user_id}/favourites/{favourite_id}",
+            token=token,
+        )
+
+    async def progress(self, user_id: str, page_size: int = 100) -> dict[str, Any]:
+        """Return the user's listening progress history."""
+        token = await self._token()
+        return await self.get(
+            f"/radio/userdata/{user_id}/progress",
+            token=token,
+            pageSize=page_size,
+        )
+
+    async def episode_progress(
+        self, user_id: str, series_id: str, episode_id: str
+    ) -> dict[str, Any]:
+        """Return the user's progress for one podcast episode."""
+        token = await self._token()
+        data = await self.get(
+            f"/radio/userdata/{user_id}/progress/podcastepisode/{_progress_content_id(series_id, episode_id)}",
+            token=token,
+        )
+        assert isinstance(data, dict)
+        return data
+
+    async def put_progress(
+        self,
+        user_id: str,
+        series_id: str,
+        episode_id: str,
+        start_position: int,
+        position: int,
+    ) -> None:
+        """
+        Report playback progress for one podcast episode to NRK.
+
+        :param user_id: The NRK user id.
+        :param series_id: The NRK series id.
+        :param episode_id: The NRK episode id.
+        :param start_position: Where playback started, in seconds.
+        :param position: The current playback position, in seconds.
+        """
+        token = await self._token()
+        await self.request(
+            "PUT",
+            f"/radio/userdata/{user_id}/progress/podcastepisode/{_progress_content_id(series_id, episode_id)}",
+            token=token,
+            body={
+                "startPlaybackPosition": format_duration(start_position),
+                "position": format_duration(position),
+            },
+        )
+
+    async def _token(self) -> str:
+        """Return an access token, or raise when no account is configured."""
+        if self.auth is None:
+            msg = "No NRK account is configured"
+            raise NrkApiError(msg)
+        return await self.auth.get_access_token()
+
 
 def catalog_path(series_id: str, season_id: str | None = None) -> str:
     """Return the catalog path for a series, or for one of its custom seasons."""
     if season_id:
         return f"/radio/catalog/podcast/{series_id}/seasons/{season_id}"
     return f"/radio/catalog/podcast/{series_id}"
+
+
+def format_duration(seconds: int) -> str:
+    """
+    Return a whole-second duration as the ISO-8601 form NRK's API expects.
+
+    :param seconds: The duration in seconds; negative values are treated as zero.
+    """
+    seconds = max(int(seconds), 0)
+    hours, remainder = divmod(seconds, 3600)
+    minutes, seconds = divmod(remainder, 60)
+    parts = []
+    if hours:
+        parts.append(f"{hours}H")
+    if minutes:
+        parts.append(f"{minutes}M")
+    if seconds or not parts:
+        parts.append(f"{seconds}S")
+    return f"PT{''.join(parts)}"
+
+
+def _progress_content_id(series_id: str, episode_id: str) -> str:
+    """Return the URL-safe progress content id for a podcast episode."""
+    return quote(f"{series_id}|{episode_id}", safe="")
+
+
+def _favourite_id(favourite: dict[str, Any]) -> str | None:
+    """Return the id NRK uses to delete a favourite, if it can be found."""
+    favourite_id = favourite.get("id")
+    if isinstance(favourite_id, str):
+        return favourite_id
+
+    links = favourite.get("_links") or {}
+    for relation in ("deleteFavourite", "self"):
+        href = (links.get(relation) or {}).get("href") or ""
+        if isinstance(href, str) and href:
+            return href.rstrip("/").rsplit("/", 1)[-1]
+    return None
 
 
 # --- item id encoding -------------------------------------------------------

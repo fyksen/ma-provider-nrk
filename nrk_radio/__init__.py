@@ -2,15 +2,17 @@
 NRK Radio podcast provider for Music Assistant.
 
 Serves the podcast catalogue of NRK, the Norwegian public broadcaster, through the
-same public API its own apps use. No account is needed: the catalogue is open and
-episodes are plain MP3 files.
+same public API its own apps use. An optional NRK browser session adds favourites
+and listening progress on top of the open catalogue.
 """
 
 from __future__ import annotations
 
-from typing import TYPE_CHECKING, Any
+from datetime import datetime
+from typing import TYPE_CHECKING, Any, TypeVar
 
-from music_assistant_models.config_entries import ConfigEntry
+from music_assistant_models.background_task import TaskSchedule
+from music_assistant_models.config_entries import ConfigActionResult, ConfigEntry, ProviderError
 from music_assistant_models.enums import (
     ConfigEntryType,
     ContentType,
@@ -19,7 +21,13 @@ from music_assistant_models.enums import (
     ProviderFeature,
     StreamType,
 )
-from music_assistant_models.errors import MediaNotFoundError, UnplayableMediaError
+from music_assistant_models.errors import (
+    ActionUnavailable,
+    InvalidDataError,
+    LoginFailed,
+    MediaNotFoundError,
+    UnplayableMediaError,
+)
 from music_assistant_models.media_items import (
     AudioFormat,
     BrowseFolder,
@@ -55,9 +63,10 @@ from .api import (
     split_podcast_id,
     stream_url_from_manifest,
 )
+from .auth import NrkAuth, NrkSessionUnavailable, normalize_session_cookie
 
 if TYPE_CHECKING:
-    from collections.abc import AsyncGenerator, Sequence
+    from collections.abc import AsyncGenerator, Awaitable, Callable, Sequence
 
     from music_assistant_models.config_entries import ProviderConfig
     from music_assistant_models.provider import ProviderManifest
@@ -65,7 +74,18 @@ if TYPE_CHECKING:
     from music_assistant.mass import MusicAssistant
     from music_assistant.models import ProviderInstanceType
 
+_T = TypeVar("_T")
+
 CONF_MAX_EPISODES = "max_episodes"
+CONF_SESSION_COOKIE = "session_cookie"
+CONF_CHECK_LOGIN = "check_login"
+
+# A bare slug: the tasks controller resolves it under the background_task group.
+CHECK_LOGIN_TASK_ID = "check_nrk_login"
+CHECK_LOGIN_INTERVAL_HOURS = 6
+
+# The message account calls fail fast with once the cookie is known to be rejected.
+SESSION_EXPIRED_MESSAGE = "The NRK session cookie is no longer accepted"
 
 # Catalogues bigger than this are broken up by initial letter when browsing, so a
 # category like Lyddrama (1000+ series) does not arrive as one endless list.
@@ -78,8 +98,8 @@ CACHE_SEARCH = 3600 * 24
 SUPPORTED_FEATURES = {
     ProviderFeature.BROWSE,
     ProviderFeature.SEARCH,
-    # NRK's own favourites need a logged-in account. As with the other podcast
-    # providers, "library" here means the podcasts the user added within MA.
+    # With an account, NRK's own favourites become the provider library; without
+    # one, "library" means the podcasts the user added within Music Assistant.
     ProviderFeature.LIBRARY_PODCASTS,
 }
 
@@ -96,14 +116,19 @@ async def setup(
     mass: MusicAssistant, manifest: ProviderManifest, config: ProviderConfig
 ) -> ProviderInstanceType:
     """Initialize provider(instance) with given configuration."""
-    return NrkRadioProvider(mass, manifest, config, SUPPORTED_FEATURES)
+    features = set(SUPPORTED_FEATURES)
+    if config.get_value(CONF_SESSION_COOKIE):
+        features.add(ProviderFeature.LIBRARY_PODCASTS_EDIT)
+    return NrkRadioProvider(mass, manifest, config, features)
 
 
 class NrkRadioProvider(MusicProvider):
     """Podcast provider for NRK Radio."""
 
     api: NrkApi
+    auth: NrkAuth | None
     throttler: ThrottlerManager
+    user_id: str | None
 
     @property
     def is_streaming_provider(self) -> bool:
@@ -120,20 +145,172 @@ class NrkRadioProvider(MusicProvider):
         # psapi publishes no limit; it serves NRK's own national apps and answers a
         # ~10 requests/s walk without a single 429, so pace politely but briskly
         self.throttler = ThrottlerManager(rate_limit=10, period=1)
-        self.api = NrkApi(self.mass.http_session, self.throttler)
         self.max_episodes = int(str(self.config.get_value(CONF_MAX_EPISODES) or 0))
+
+        self.auth = None
+        self.user_id = None
+        self._session_expired = False
+        raw_cookie = self.config.get_value(CONF_SESSION_COOKIE)
+        if isinstance(raw_cookie, str) and (cookie := normalize_session_cookie(raw_cookie)):
+            self.auth = NrkAuth(self.mass.http_session, self.throttler, cookie)
+            try:
+                self.user_id = await self.auth.get_user_id()
+            except LoginFailed:
+                self.logger.exception("The NRK session cookie is no longer valid")
+                raise
+            except NrkSessionUnavailable:
+                self.logger.exception("NRK could not confirm the session cookie")
+                raise
+            # a login error an earlier run recorded must not keep flagging a
+            # session that just proved valid
+            stale = self.config.last_error
+            if stale is not None and stale.error_code == LoginFailed.error_code:
+                self.mass.config.update_provider_last_error(self.instance_id, None)
+            self.mass.tasks.register_scheduled_task(
+                task_id=f"{CHECK_LOGIN_TASK_ID}_{self.instance_id}",
+                name="Check NRK login",
+                handler=self._check_nrk_login,
+                schedule=TaskSchedule.hourly(every=CHECK_LOGIN_INTERVAL_HOURS),
+                translation_key=CHECK_LOGIN_TASK_ID,
+                translation_owner=self.translation_owner,
+            )
+        self.api = NrkApi(self.mass.http_session, self.throttler, self.auth)
+
+    async def unload(self, is_removed: bool = False) -> None:  # noqa: FBT001, FBT002
+        """Stop the scheduled login check when the provider unloads."""
+        self.mass.tasks.unregister_scheduled_task(
+            f"{CHECK_LOGIN_TASK_ID}_{self.instance_id}",
+            clear_persisted_state=is_removed,
+        )
 
     async def get_config_entries(self) -> tuple[ConfigEntry, ...]:
         """Return Config entries to setup this provider."""
-        return (
+        entries: list[ConfigEntry] = [
             CONF_ENTRY_LIBRARY_SYNC_PODCASTS_HIDDEN,
+            ConfigEntry(
+                key=CONF_SESSION_COOKIE,
+                type=ConfigEntryType.SECURE_STRING,
+                required=False,
+                category="account",
+                help_link="https://github.com/fyksen/ma-provider-nrk#optional-nrk-account-sync",
+            ),
+        ]
+        if self.config.get_value(CONF_SESSION_COOKIE):
+            entries.append(
+                ConfigEntry(
+                    key=CONF_CHECK_LOGIN,
+                    type=ConfigEntryType.ACTION,
+                    action=CONF_CHECK_LOGIN,
+                    category="account",
+                    required=False,
+                )
+            )
+        entries.append(
             ConfigEntry(
                 key=CONF_MAX_EPISODES,
                 type=ConfigEntryType.INTEGER,
                 required=False,
                 default_value=0,
+            )
+        )
+        return tuple(entries)
+
+    async def handle_config_action(
+        self, action: str
+    ) -> tuple[ConfigEntry, ...] | ConfigActionResult | None:
+        """
+        Check the NRK session on demand when the check-login button is pressed.
+
+        :param action: The action id of the pressed button.
+        :raises InvalidDataError: When NRK no longer accepts the session cookie.
+        :raises ActionUnavailable: When NRK cannot be reached to check it.
+        """
+        if action != CONF_CHECK_LOGIN:
+            return await super().handle_config_action(action)
+        if self.auth is None:
+            raise ActionUnavailable("No NRK session cookie is configured")
+        try:
+            await self.auth.verify()
+        except LoginFailed as err:
+            self._mark_session_expired(err)
+            raise InvalidDataError(
+                f"{SESSION_EXPIRED_MESSAGE}: {err}",
+                translation_key="session_cookie_expired",
+                translation_owner=self.translation_owner,
+            ) from err
+        except NrkSessionUnavailable as err:
+            raise ActionUnavailable(
+                f"NRK could not be reached to check the session: {err}"
+            ) from err
+        self._clear_session_expired()
+        return ConfigActionResult(
+            message="The NRK session is valid; favourites and listening progress are syncing.",
+            translation_key="check_login_valid",
+        )
+
+    # --- session health ------------------------------------------------------
+
+    async def _check_nrk_login(self) -> None:
+        """Check the NRK session on a schedule, flagging the provider when it expired."""
+        if self.auth is None:
+            return
+        try:
+            await self.auth.verify()
+        except LoginFailed as err:
+            self._mark_session_expired(err)
+        except NrkSessionUnavailable as err:
+            # NRK being unreachable says nothing about the cookie; the next run retries
+            self.logger.warning("Could not check the NRK session: %s", err)
+        else:
+            self._clear_session_expired()
+
+    def _mark_session_expired(self, err: LoginFailed) -> None:
+        """
+        Record that NRK rejected the session cookie, so the UI asks for a new one.
+
+        The provider stays loaded: the open catalogue keeps working while the
+        account sync waits for a fresh cookie.
+
+        :param err: The rejection NRK reported.
+        """
+        if self._session_expired:
+            # already flagged; rewriting the same error every run would only be noise
+            return
+        self._session_expired = True
+        self.logger.error("%s: %s", SESSION_EXPIRED_MESSAGE, err)
+        self.mass.config.update_provider_last_error(
+            self.instance_id,
+            ProviderError(
+                error_code=LoginFailed.error_code,
+                message=f"{SESSION_EXPIRED_MESSAGE}. Log in to radio.nrk.no in a browser and "
+                "paste a fresh cookie in the provider's settings.",
+                translation_key="session_cookie_expired",
+                translation_owner=self.translation_owner,
             ),
         )
+
+    def _clear_session_expired(self) -> None:
+        """Drop the expired-session flag and the provider error that came with it."""
+        if not self._session_expired:
+            return
+        self._session_expired = False
+        self.mass.config.update_provider_last_error(self.instance_id, None)
+
+    async def _account(self, call: Callable[[], Awaitable[_T]]) -> _T:
+        """
+        Await an NRK account call, flagging the provider when the session is rejected.
+
+        :param call: The account API call to await.
+        :raises LoginFailed: When the session cookie is known or found to be rejected.
+        """
+        if self._session_expired:
+            # NRK already rejected the cookie: fail fast instead of calling again
+            raise LoginFailed(SESSION_EXPIRED_MESSAGE)
+        try:
+            return await call()
+        except LoginFailed as err:
+            self._mark_session_expired(err)
+            raise
 
     # --- search -------------------------------------------------------------
 
@@ -161,10 +338,18 @@ class NrkRadioProvider(MusicProvider):
         """
         Retrieve the podcasts in the library.
 
-        NRK's own favourites are tied to an account, so the provider has no library of
-        its own. What syncs here are the podcasts the user added to MA from search or
-        browse, refreshed so titles, artwork and episode counts stay current.
+        With an NRK account this is the user's NRK Radio favourites. Without one,
+        it refreshes the podcasts the user added within Music Assistant so titles,
+        artwork and episode counts stay current.
         """
+        if self.auth is not None and self.user_id is not None:
+            user_id = self.user_id
+            data = await self._account(lambda: self.api.favourites(user_id))
+            for favourite in data.get("favourites") or []:
+                if podcast := self._parse_favourite(favourite):
+                    yield podcast
+            return
+
         library_items = await self.mass.music.podcasts.get_library_items_by_prov_id(
             provider_instance=self.instance_id
         )
@@ -183,6 +368,35 @@ class NrkRadioProvider(MusicProvider):
                 item.item_id = mapping.item_id
                 item.provider_mappings = {mapping}
                 yield item
+
+    async def library_add(self, item: MediaItemType) -> bool:
+        """
+        Add a podcast to the user's NRK favourites.
+
+        :param item: The podcast to favourite.
+        """
+        if self.auth is None or self.user_id is None or not isinstance(item, Podcast):
+            return await super().library_add(item)
+
+        series_id, _ = split_podcast_id(item.item_id)
+        user_id = self.user_id
+        await self._account(lambda: self.api.add_favourite(user_id, series_id))
+        return True
+
+    async def library_remove(self, prov_item_id: str, media_type: MediaType) -> bool:
+        """
+        Remove a podcast from the user's NRK favourites.
+
+        :param prov_item_id: The provider item id of the podcast.
+        :param media_type: The media type of the item.
+        """
+        if self.auth is None or self.user_id is None or media_type != MediaType.PODCAST:
+            return await super().library_remove(prov_item_id, media_type)
+
+        series_id, _ = split_podcast_id(prov_item_id)
+        user_id = self.user_id
+        await self._account(lambda: self.api.remove_favourite(user_id, series_id))
+        return True
 
     # --- podcasts and episodes ----------------------------------------------
 
@@ -241,6 +455,89 @@ class NrkRadioProvider(MusicProvider):
             can_seek=True,
             allow_seek=True,
         )
+
+    # --- account sync -------------------------------------------------------
+
+    async def get_resume_position(
+        self, item_id: str, media_type: MediaType
+    ) -> tuple[bool, int, datetime | None]:
+        """
+        Return the NRK resume point for a podcast episode.
+
+        :param item_id: The provider item id of the episode.
+        :param media_type: The media type, which must be a podcast episode.
+        """
+        if self.auth is None or self.user_id is None or media_type != MediaType.PODCAST_EPISODE:
+            return (False, 0, None)
+
+        podcast_id, episode_id = split_episode_id(item_id)
+        series_id, _ = split_podcast_id(podcast_id)
+        user_id = self.user_id
+        try:
+            progress = await self._account(
+                lambda: self.api.episode_progress(user_id, series_id, episode_id)
+            )
+        except LoginFailed:
+            # the provider is flagged for a fresh cookie; there is no progress to read
+            return (False, 0, None)
+        except NrkNotFoundError:
+            return (False, 0, None)
+        except (NrkApiError, NrkSessionUnavailable) as err:
+            self.logger.warning("Could not read NRK progress for %s: %s", item_id, err)
+            return (False, 0, None)
+
+        state = progress.get("progress")
+        in_progress = progress.get("inProgress") or {}
+        position = parse_duration(in_progress.get("time"))
+        registered = _parse_datetime(progress.get("registeredAt"))
+        return (state == "finished", position * 1000, registered)
+
+    async def on_played(  # noqa: PLR0913, PLR0917
+        self,
+        media_type: MediaType,
+        prov_item_id: str,
+        fully_played: bool,  # noqa: FBT001
+        position: int,
+        media_item: MediaItemType,
+        is_playing: bool = False,  # noqa: FBT001, FBT002
+    ) -> None:
+        """
+        Report Music Assistant playback progress back to NRK.
+
+        :param media_type: The media type of the played item.
+        :param prov_item_id: The provider item id of the episode.
+        :param fully_played: Whether the episode was played to the end.
+        :param position: The last known position, in seconds.
+        :param media_item: The full media item details.
+        :param is_playing: Whether the episode is still playing.
+        """
+        if (
+            self.auth is None
+            or self.user_id is None
+            or media_type != MediaType.PODCAST_EPISODE
+            or not isinstance(media_item, PodcastEpisode)
+        ):
+            return
+        # Music Assistant reports an explicit "mark as unplayed" action this way;
+        # NRK has no equivalent on the progress endpoint, so leave the history alone.
+        if position == 0 and not fully_played and not is_playing:
+            return
+
+        podcast_id, episode_id = split_episode_id(prov_item_id)
+        series_id, _ = split_podcast_id(podcast_id)
+        if fully_played and (duration := int(media_item.duration or 0)) > 0:
+            position = max(position, duration)
+
+        user_id = self.user_id
+        try:
+            await self._account(
+                lambda: self.api.put_progress(user_id, series_id, episode_id, 0, position)
+            )
+        except LoginFailed:
+            # _account already flagged the provider; reporting progress is best-effort
+            return
+        except (NrkApiError, NrkSessionUnavailable) as err:
+            self.logger.warning("Could not report NRK progress for %s: %s", prov_item_id, err)
 
     # --- browse -------------------------------------------------------------
 
@@ -395,6 +692,35 @@ class NrkRadioProvider(MusicProvider):
             podcast.metadata.genres = {name}
         return podcast
 
+    def _parse_favourite(self, favourite: dict[str, Any]) -> Podcast | None:
+        """Parse one entry of the user's NRK favourites."""
+        embedded = favourite.get("_embedded") or {}
+        source = embedded.get("podcast") or embedded.get("series") or {}
+        links = favourite.get("_links") or {}
+        series_id = (
+            source.get("seriesId")
+            or favourite.get("seriesId")
+            or _series_id_from_link(links.get("podcasts", {}).get("href"))
+        )
+        if not series_id:
+            return None
+
+        titles = source.get("titles") or {}
+        item_id = make_podcast_id(str(series_id))
+        podcast = Podcast(
+            item_id=item_id,
+            provider=self.instance_id,
+            name=titles.get("title") or str(series_id),
+            publisher="NRK",
+            provider_mappings={self._provider_mapping(item_id)},
+        )
+        podcast.metadata.description = titles.get("subtitle")
+        podcast.metadata.description_language = "no"
+        podcast.metadata.images = self._images(
+            source.get("squareImage"), source.get("image"), source.get("posterImage")
+        )
+        return podcast
+
     def _parse_episode(
         self,
         prov_podcast_id: str,
@@ -418,3 +744,23 @@ class NrkRadioProvider(MusicProvider):
         episode.metadata.description_language = "no"
         episode.metadata.images = self._images(entry.get("squareImage"), entry.get("image"))
         return episode
+
+
+def _series_id_from_link(href: Any) -> str | None:
+    """Return the series id in an NRK catalogue link."""
+    if not isinstance(href, str) or not href:
+        return None
+    parts = href.rstrip("/").split("/")
+    if len(parts) < 2:
+        return None
+    return parts[-1] or None
+
+
+def _parse_datetime(value: Any) -> datetime | None:
+    """Parse an ISO-8601 timestamp from an NRK response."""
+    if not isinstance(value, str):
+        return None
+    try:
+        return datetime.fromisoformat(value)
+    except ValueError:
+        return None

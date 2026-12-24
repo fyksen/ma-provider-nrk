@@ -1,12 +1,35 @@
 {
+  "config_categories": {
+    "account": {
+      "label": "NRK account"
+    }
+  },
   "config_entries": {
     "max_episodes": {
       "label": "Maximum number of episodes per podcast (0 for all)",
       "description": "Limits how many episodes are fetched for each podcast. The most recent episodes are kept. Useful for long-running series with hundreds of episodes."
+    },
+    "session_cookie": {
+      "label": "NRK session cookie",
+      "description": "Optional. Paste the full Cookie header printed by scripts/login.py or scripts/firefox_cookies.py from a browser logged in to radio.nrk.no to sync NRK favourites and listening progress."
+    },
+    "check_login": {
+      "label": "Check NRK login",
+      "description": "Verify that the stored session cookie still works, without waiting for the next scheduled check.",
+      "action_label": "Check now"
     }
+  },
+  "config_actions": {
+    "check_login_valid": "The NRK session is valid; favourites and listening progress are syncing."
+  },
+  "background_task": {
+    "check_nrk_login": "Check NRK login"
+  },
+  "errors": {
+    "session_cookie_expired": "The NRK session cookie is no longer accepted. Log in to radio.nrk.no in a browser and paste a fresh cookie in the provider's settings."
   },
   "manifest": {
     "name": "NRK Radio",
-    "description": "Stream podcasts from NRK, the Norwegian public broadcaster."
+    "description": "Stream podcasts from NRK, and optionally sync favourites and listening progress from your NRK account."
   }
 }
