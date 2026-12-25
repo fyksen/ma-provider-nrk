@@ -8,7 +8,8 @@ and listening progress on top of the open catalogue.
 
 from __future__ import annotations
 
-from datetime import datetime
+import time
+from datetime import UTC, datetime
 from typing import TYPE_CHECKING, Any, TypeVar
 
 from music_assistant_models.background_task import TaskSchedule
@@ -55,10 +56,12 @@ from .api import (
     NrkApiError,
     NrkNotFoundError,
     duration_from_manifest,
+    format_duration,
     image_urls,
     make_episode_id,
     make_podcast_id,
     parse_duration,
+    progress_by_episode,
     split_episode_id,
     split_podcast_id,
     stream_url_from_manifest,
@@ -98,6 +101,10 @@ LETTER_BROWSE_THRESHOLD = 250
 CACHE_CATALOG = 3600 * 12
 CACHE_SERIES = 3600 * 6
 CACHE_SEARCH = 3600 * 24
+
+# How long the account's listening progress serves episode listings before it is
+# re-read; a play report refreshes the one entry it reported at once.
+PROGRESS_CACHE_SECONDS = 60
 
 SUPPORTED_FEATURES = {
     ProviderFeature.BROWSE,
@@ -179,23 +186,28 @@ class NrkRadioProvider(MusicProvider):
         self.auth = None
         self.user_id = None
         self._session_expired = False
+        self._remote_progress: dict[str, dict[str, Any]] = {}
+        self._progress_fetched_at: float = -PROGRESS_CACHE_SECONDS
         if cookie := normalize_session_cookie(self._session_cookie()):
-            self.auth = NrkAuth(self.mass.http_session, self.throttler, cookie)
+            self.auth = NrkAuth.for_account(self.mass, self.throttler, cookie)
             try:
                 session = await self.auth.get_session()
-                self.user_id = session.user_id
             except LoginFailed:
                 self.logger.exception("The NRK session cookie is no longer valid")
+                await self._close_auth()
                 raise
             except NrkSessionUnavailable:
-                self.logger.exception("NRK could not confirm the session cookie")
+                self.logger.exception("NRK could not be confirmed the session cookie")
+                await self._close_auth()
                 raise
+            self.user_id = session.user_id
             # a login error an earlier run recorded must not keep flagging a
             # session that just proved valid
             stale = self.config.last_error
             if stale is not None and stale.error_code == LoginFailed.error_code:
                 self.mass.config.update_provider_last_error(self.instance_id, None)
             await self._migrate_legacy_cookie(session)
+            self._heal_stale_identity(session)
             self.mass.tasks.register_scheduled_task(
                 task_id=f"{CHECK_LOGIN_TASK_ID}_{self.instance_id}",
                 name="Check NRK login",
@@ -231,12 +243,41 @@ class NrkRadioProvider(MusicProvider):
         """Return the configured session cookie: setup data first, the 0.2.0 option behind it."""
         return _configured_cookie(self.mass, self.instance_id)
 
+    def _heal_stale_identity(self, session: NrkSession) -> None:
+        """
+        Correct a stored account identity that no longer matches its session.
+
+        A session that was once verified through another account's cookies could
+        store the wrong id and name here; the session just proved whose it is,
+        so trust that over what is stored.
+
+        :param session: The NRK session the stored cookie was verified against.
+        """
+        if str(self.get_setup_value(CONF_USER_ID) or "") == session.user_id and str(
+            self.get_setup_value(CONF_DISPLAY_NAME) or ""
+        ) == (session.display_name or ""):
+            return
+        self._update_setup_data(CONF_USER_ID, session.user_id)
+        self._update_setup_data(CONF_DISPLAY_NAME, session.display_name)
+        self.logger.warning(
+            "Corrected the account of instance %s to %s",
+            self.instance_id,
+            session.display_name or session.user_id,
+        )
+
     async def unload(self, is_removed: bool = False) -> None:  # noqa: FBT001, FBT002
-        """Stop the scheduled login check when the provider unloads."""
+        """Stop the scheduled login check and close the account session."""
         self.mass.tasks.unregister_scheduled_task(
             f"{CHECK_LOGIN_TASK_ID}_{self.instance_id}",
             clear_persisted_state=is_removed,
         )
+        await self._close_auth()
+
+    async def _close_auth(self) -> None:
+        """Close the account's private HTTP session."""
+        if self.auth is not None:
+            await self.auth.close()
+            self.auth = None
 
     async def get_config_entries(self) -> tuple[ConfigEntry, ...]:
         """
@@ -488,10 +529,15 @@ class NrkRadioProvider(MusicProvider):
         mapping = ItemMapping.from_item(podcast)
         # NRK lists episodes newest first; MA numbers them oldest to newest
         positions = rank_episodes_by_date([ep.get("date") for ep in raw_episodes])
-        return [
+        episodes = [
             self._parse_episode(prov_podcast_id, raw, position, mapping)
             for position, raw in zip(positions, raw_episodes, strict=True)
         ]
+        # the account's listening progress marks the episodes as NRK's own apps show them
+        await self._update_progress()
+        for episode in episodes:
+            self._apply_progress(episode)
+        return episodes
 
     # --- streaming ----------------------------------------------------------
 
@@ -599,6 +645,51 @@ class NrkRadioProvider(MusicProvider):
             return
         except (NrkApiError, NrkSessionUnavailable) as err:
             self.logger.warning("Could not report NRK progress for %s: %s", prov_item_id, err)
+            return
+        # keep the cached progress current, so the episode listings reflect the
+        # report at once instead of after the next progress fetch
+        self._remote_progress[f"{series_id}|{episode_id}"] = {
+            "progress": "finished" if fully_played else "inProgress",
+            "inProgress": {"time": format_duration(position)},
+            "registeredAt": datetime.now(UTC).isoformat(),
+        }
+
+    # --- listening progress --------------------------------------------------
+
+    async def _update_progress(self, force: bool = False) -> None:  # noqa: FBT001, FBT002
+        """
+        Read the account's NRK listening progress, when the cached one ran stale.
+
+        :param force: Read it even when the cache window has not passed, which a
+            playback start relies on to see progress made elsewhere just now.
+        """
+        if self.auth is None or self.user_id is None:
+            return
+        if not force and time.monotonic() - self._progress_fetched_at < PROGRESS_CACHE_SECONDS:
+            return
+        user_id = self.user_id
+        try:
+            listing = await self.api.progress(user_id)
+        except (LoginFailed, NrkApiError, NrkSessionUnavailable) as err:
+            # the progress is optional; listing and playing the episodes is not
+            self.logger.debug("Could not read the NRK listening progress: %s", err)
+            return
+        self._remote_progress = progress_by_episode(listing)
+        self._progress_fetched_at = time.monotonic()
+
+    def _apply_progress(self, episode: PodcastEpisode) -> None:
+        """Mark an episode with the account's NRK listening progress, where it has some."""
+        if not self._remote_progress:
+            return
+        podcast_id, episode_id = split_episode_id(episode.item_id)
+        series_id, _ = split_podcast_id(podcast_id)
+        entry = self._remote_progress.get(f"{series_id}|{episode_id}")
+        if entry is None:
+            return
+        in_progress = entry.get("inProgress") or {}
+        episode.fully_played = entry.get("progress") == "finished"
+        episode.resume_position_ms = parse_duration(in_progress.get("time")) * 1000
+        episode.resume_position_timestamp = _parse_datetime(entry.get("registeredAt"))
 
     # --- browse -------------------------------------------------------------
 

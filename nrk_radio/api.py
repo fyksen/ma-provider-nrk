@@ -265,13 +265,30 @@ class NrkApi:
         )
 
     async def progress(self, user_id: str, page_size: int = 100) -> dict[str, Any]:
-        """Return the user's listening progress history."""
+        """
+        Return all of the user's listening progress entries.
+
+        :param user_id: The NRK user id.
+        :param page_size: Progress entries to request per call.
+        """
         token = await self._token()
-        return await self.get(
-            f"/radio/userdata/{user_id}/progress",
-            token=token,
-            pageSize=page_size,
-        )
+        path: str | None = f"/radio/userdata/{user_id}/progress"
+        params: dict[str, Any] = {"pageSize": page_size}
+        collected: list[dict[str, Any]] = []
+        seen: set[str] = set()
+        while path:
+            data = await self.get(path, token=token, **params)
+            page = data.get("progresses") or []
+            if not page:
+                break
+            collected.extend(page)
+            next_link = data.get("_links", {}).get("next", {}).get("href")
+            # psapi's next link repeats itself once the pages run out
+            if not next_link or next_link in seen:
+                break
+            seen.add(next_link)
+            path, params = next_link, {}
+        return {"progresses": collected}
 
     async def episode_progress(
         self, user_id: str, series_id: str, episode_id: str
@@ -345,6 +362,23 @@ def format_duration(seconds: int) -> str:
     if seconds or not parts:
         parts.append(f"{seconds}S")
     return f"PT{''.join(parts)}"
+
+
+def progress_by_episode(progress: dict[str, Any]) -> dict[str, dict[str, Any]]:
+    """
+    Return the progress entries of a progress listing, by episode content id.
+
+    Each entry's id is the `<series id>|<episode id>` the progress endpoints
+    address an episode by.
+
+    :param progress: A listing returned by :meth:`NrkApi.progress`.
+    """
+    entries: dict[str, dict[str, Any]] = {}
+    for entry in progress.get("progresses") or []:
+        content_id = entry.get("id")
+        if isinstance(content_id, str) and content_id:
+            entries[content_id] = entry
+    return entries
 
 
 def _progress_content_id(series_id: str, episode_id: str) -> str:

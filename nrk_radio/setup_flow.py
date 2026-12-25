@@ -10,6 +10,7 @@ apart.
 
 from __future__ import annotations
 
+import re
 from typing import TYPE_CHECKING
 
 from music_assistant_models.config_entries import ConfigEntry
@@ -26,6 +27,9 @@ if TYPE_CHECKING:
     from music_assistant_models.config_entries import ConfigValueType
 
     from music_assistant.models.setup_flow import SetupSession
+
+# the shape of one bare nrk-auth-v2 value: a contiguous run of cookie characters
+BARE_COOKIE_VALUE = re.compile(r"[A-Za-z0-9_-]+")
 
 
 async def run_setup(session: SetupSession) -> None:
@@ -75,8 +79,17 @@ async def _sign_in_data(session: SetupSession, raw_cookie: str) -> dict[str, Con
     :param raw_cookie: The cookie value as the user pasted it.
     :raises SetupFlowError: When no usable cookie was pasted, or NRK refuses it.
     """
+    raw = raw_cookie.strip()
+    if "=" not in raw and not BARE_COOKIE_VALUE.fullmatch(raw):
+        # several values pasted in one go, or the row next to the cookie: the
+        # values NRK accepts never hold a separator or a dot
+        raise SetupFlowError(
+            "This is not one single nrk-auth-v2 value; copy only the Value of the "
+            "nrk-auth-v2 cookie and paste nothing around it",
+            translation_key="cookie_not_single_value",
+        )
     try:
-        cookie = normalize_session_cookie(raw_cookie)
+        cookie = normalize_session_cookie(raw)
     except ValueError as err:
         raise SetupFlowError(str(err)) from err
     if cookie is None:
@@ -86,8 +99,9 @@ async def _sign_in_data(session: SetupSession, raw_cookie: str) -> dict[str, Con
         )
 
     # check the cookie with NRK before anything is stored, so a typo never leaves
-    # the user with an instance that cannot load
-    auth = NrkAuth(session.mass.http_session, ThrottlerManager(rate_limit=10, period=1), cookie)
+    # the user with an instance that cannot load; the account gets a session of
+    # its own, whose empty cookie jar keeps other accounts' cookies out
+    auth = NrkAuth.for_account(session.mass, ThrottlerManager(rate_limit=10, period=1), cookie)
     try:
         account = await auth.verify()
     except LoginFailed as err:
@@ -100,6 +114,8 @@ async def _sign_in_data(session: SetupSession, raw_cookie: str) -> dict[str, Con
             f"NRK could not be reached to check the session cookie: {err}",
             translation_key="nrk_unreachable",
         ) from err
+    finally:
+        await auth.close()
 
     return {
         CONF_SESSION_COOKIE: cookie,

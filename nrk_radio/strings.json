@@ -35,6 +35,7 @@
   "errors": {
     "session_cookie_expired": "The NRK session cookie is no longer accepted. Log in to radio.nrk.no in a browser and paste a fresh cookie in the provider's settings.",
     "cookie_missing": "Paste the Cookie header printed by scripts/login.py or scripts/firefox_cookies.py to sign in.",
+    "cookie_not_single_value": "This is not one single nrk-auth-v2 value. Copy only the Value of the nrk-auth-v2 cookie for https://radio.nrk.no and paste nothing around it.",
     "cookie_rejected": "NRK did not accept this session cookie. Log in to radio.nrk.no in a browser, copy a fresh Cookie header and try again.",
     "nrk_unreachable": "NRK could not be reached to check the session cookie. Please try again."
   },

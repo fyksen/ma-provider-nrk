@@ -8,7 +8,7 @@ import time
 from dataclasses import dataclass
 from typing import TYPE_CHECKING, Any
 
-from aiohttp import ClientError
+from aiohttp import ClientError, DummyCookieJar
 from music_assistant_models.errors import (
     LoginFailed,
     MusicAssistantError,
@@ -17,12 +17,14 @@ from music_assistant_models.errors import (
     RetriesExhausted,
 )
 
+from music_assistant.helpers.aiohttp_client import create_clientsession
 from music_assistant.helpers.throttle_retry import parse_retry_after, throttle_with_retries
 
 if TYPE_CHECKING:
     from aiohttp import ClientSession
 
     from music_assistant.helpers.throttle_retry import ThrottlerManager
+    from music_assistant.mass import MusicAssistant
 
 # The endpoint the NRK Radio web client uses to turn a browser session into an
 # access token. It needs no client secret, which keeps account support out of
@@ -120,9 +122,10 @@ class NrkAuth:
 
     def __init__(self, session: ClientSession, throttler: ThrottlerManager, cookie: str) -> None:
         """
-        Initialize with the shared aiohttp session and throttler.
+        Initialize with the aiohttp session and throttler to use.
 
-        :param session: The aiohttp session the server shares with the provider.
+        :param session: An HTTP session reserved for this account; build it with
+            :meth:`for_account` so no other account's cookies can ride along.
         :param throttler: The provider's throttler, which every request goes through.
         :param cookie: A Cookie header value for an logged-in NRK browser session.
         """
@@ -131,6 +134,27 @@ class NrkAuth:
         self.cookie = cookie
         self.logger = LOGGER
         self._cached: NrkSession | None = None
+
+    @classmethod
+    def for_account(cls, mass: MusicAssistant, throttler: ThrottlerManager, cookie: str) -> NrkAuth:
+        """
+        Create an NrkAuth with a private HTTP session for one account.
+
+        NRK's session endpoint answers with auth cookies of its own, and on the
+        server's shared session the cookie jar would carry them from one
+        account's calls into the next account's, making NRK answer as the wrong
+        user. Every account therefore gets a session whose jar keeps nothing:
+        only the cookie given here is ever sent.
+
+        :param mass: The Music Assistant server the account is used in.
+        :param throttler: The throttler, which every request goes through.
+        :param cookie: A Cookie header value for an logged-in NRK browser session.
+        """
+        return cls(create_clientsession(mass, cookie_jar=DummyCookieJar()), throttler, cookie)
+
+    async def close(self) -> None:
+        """Close the account's private HTTP session."""
+        await self.session.close()
 
     async def get_session(self) -> NrkSession:
         """

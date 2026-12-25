@@ -66,6 +66,14 @@ it is signed in as, and the cookie itself is managed by the flow: reconfigure
 the instance — the settings page offers it, and the same form comes back — to
 replace the cookie, for example when it has expired.
 
+Paste either one bare `nrk-auth-v2` value — the easiest: in the browser's
+developer tools under Storage → Cookies → `https://radio.nrk.no`, copy the Value
+of the `nrk-auth-v2` row — or the complete Cookie header, but never several
+values pasted together. A correct value is one long run of letters, digits,
+dashes and underscores with nothing around it, and only the `radio.nrk.no`
+host's cookie works: the same cookie name on `tv.nrk.no` or `www.nrk.no` is
+rejected. The flow names the mistake when something else rides along.
+
 The current NRK web session commonly sets cookies such as `nrk-auth-v2`,
 `nrk-auth-h`, `nrk-nrk-auth-opsession`, `nrk.opsession`, and `nrkidsrv`. Copy all
 of them rather than trying to pick one; the provider sends that header only to
@@ -104,6 +112,8 @@ With a valid cookie the provider:
 - uses your NRK favourites as its library;
 - adds and removes NRK favourites from Music Assistant;
 - imports NRK listening progress as resume positions;
+- marks episodes as played, and shows listening progress, from the account's NRK
+  history — per account, so a household's instances each show their own;
 - reports playback progress from Music Assistant back to NRK.
 
 The cookie is stored encrypted by Music Assistant and is sent only to NRK. NRK's
@@ -129,18 +139,32 @@ favourites, resume positions and progress. A podcast that only one account
 follows is synced only there; a podcast both accounts follow appears once in the
 Music Assistant library, served by both.
 
-### Which account a play is logged to
+NRK keeps one login per browser: signing in to the second account in the same
+browser ends the first one's session — including a copy already pasted into
+Music Assistant — and signing out ends it too. Keep every account signed in in
+its own browser, or in its own Firefox Multi-Account Container, and copy each
+cookie from the browser it lives in.
+
+### Per-user listings and plays
+
+A podcast that both accounts follow appears once in the Music Assistant
+library, and its episode listing is served by one account's instance: the
+played marks and listening progress the listing shows are that account's.
+Without further setup, every user who may see that instance gets the same
+listing — typically the first account's — even though Music Assistant's own
+play history is always per user.
 
 Playback progress is reported to every account that has the played podcast in
 its favourites, and to no others. When only one account follows a podcast there
 is nothing to decide: whoever plays it, that account's history is updated.
 
-When several accounts follow the same podcast, Music Assistant can route plays
-per person instead: restrict each user's music sources to their own NRK
-instance in their user settings, and a play is logged once, to the account of
-the user who pressed play. Resume positions are then read from that account
-first too. Music Assistant's own play history is always per user, so resume
-positions inside Music Assistant stay per person either way.
+When several accounts follow the same podcast, Music Assistant can keep the
+whole experience per person: make each instance visible only to its own user —
+Settings → Music sources → the instance → set its owner and its sharing to
+private — or restrict each user's music sources to their own NRK instance in
+their user settings. Each user's episode listings then show their own NRK
+history, a play is logged once, to the account of the user who pressed play,
+and resume positions are read from that account first too.
 
 ## Notes and limitations
 

@@ -20,6 +20,7 @@ from nrk_radio.api import (
     make_episode_id,
     make_podcast_id,
     parse_duration,
+    progress_by_episode,
     split_episode_id,
     split_podcast_id,
     stream_url_from_manifest,
@@ -52,6 +53,22 @@ def test_parse_duration() -> None:
     assert parse_duration(None) == 0
     assert parse_duration("banana") == 0
     assert parse_duration("PT1M2.5S") == 62
+
+
+def test_progress_by_episode_keys_entries_by_content_id() -> None:
+    """A progress listing's entries key by the series|episode content id."""
+    listing = {
+        "progresses": [
+            {"id": "julestemning|l_ep-one", "progress": "finished"},
+            {"id": "krimrommet|l_ep-two", "progress": "inProgress"},
+        ]
+    }
+    entries = progress_by_episode(listing)
+    assert set(entries) == {"julestemning|l_ep-one", "krimrommet|l_ep-two"}
+    assert entries["julestemning|l_ep-one"]["progress"] == "finished"
+
+    assert progress_by_episode({"progresses": []}) == {}
+    assert progress_by_episode({}) == {}
 
 
 def test_item_id_roundtrip() -> None:

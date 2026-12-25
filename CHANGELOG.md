@@ -3,6 +3,37 @@
 All notable changes to the NRK Radio provider for Music Assistant. Each version
 is published as a GitHub release of this repository.
 
+## 0.3.1 — 25 December 2026
+
+### Added: episode listings show the account's listening progress
+
+Episode listings now mark episodes as played, and show how far the account got,
+from NRK's own listening history — the way NRK's apps show them. Each instance
+reads its own account's progress, so a household's instances each reflect their
+user's history. Music Assistant's own play history still applies on top, per
+user, wherever it is newer. The README's per-user section now covers the
+episode listings too, including how to keep each account's instance visible
+only to its user so every listing and play follows the person.
+
+### Fixed: accounts mixing each other's sessions
+
+NRK's session endpoint answers with auth cookies of its own, and on Music
+Assistant's shared HTTP session the cookie jar carried them from one account's
+calls into the next account's: the second account's verification was answered
+as the first account, so an added instance stored the first user's name and id
+with the second user's cookie, and synced the first user's favourites and
+progress instead. Every account now gets a private session of its own, whose
+empty cookie jar keeps other accounts' cookies out.
+
+- An identity stored from a contaminated verification corrects itself on the
+  next load: the session proves whose account it is, and the stored id and name
+  follow it.
+- The setup flow names the common paste mistakes instead of reporting them as a
+  rejected cookie: several values pasted together, or the row next to the
+  cookie, are told apart from one clean `nrk-auth-v2` value.
+- The README now documents that NRK keeps one login per browser, and how to
+  keep several accounts signed in side by side.
+
 ## 0.3.0 — 25 December 2026
 
 ### Multiple NRK accounts

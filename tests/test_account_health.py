@@ -142,6 +142,37 @@ async def test_setup_flow_rejects_a_bad_cookie(
     assert provider.user_id == "user-1"
 
 
+async def test_setup_flow_names_a_multi_value_paste(
+    mass: MusicAssistant, nrk_session_endpoint: FakeSessionEndpoint, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """A paste of several values at once is named, not reported as a rejected cookie."""
+    step = await mass.config.setup_provider(DOMAIN)
+    assert step.type == FlowStepType.FORM
+    monkeypatch.setattr(
+        sys.modules[SERVER_AUTH_MODULE], "NRK_SESSION_ENDPOINT", nrk_session_endpoint.url()
+    )
+
+    for bad_paste in (
+        "nrk-auth-v2-value-1 nrk-auth-v2-value-2",  # two values pasted together
+        "nrk-auth-v2-value UitE8value.67BC61858ED0ED06",  # the opsession row included
+    ):
+        step = await mass.config.submit_setup_flow(
+            step.flow_id, {CONF_SIGN_IN: True, CONF_SESSION_COOKIE: bad_paste}
+        )
+        assert step.type == FlowStepType.FORM
+        assert step.errors
+
+    # a retry with one clean value goes through
+    step = await mass.config.submit_setup_flow(
+        step.flow_id, {CONF_SIGN_IN: True, CONF_SESSION_COOKIE: "nrk-auth-v2=good"}
+    )
+    assert step.type == FlowStepType.FINISH
+    assert step.result is not None
+    provider = mass.get_provider(str(step.result["instance_id"]), provider_type=NrkRadioProvider)
+    assert provider is not None
+    assert provider.user_id == "user-1"
+
+
 async def test_anonymous_instance_and_option_migration(
     mass: MusicAssistant, nrk_session_endpoint: FakeSessionEndpoint, monkeypatch: pytest.MonkeyPatch
 ) -> None:
