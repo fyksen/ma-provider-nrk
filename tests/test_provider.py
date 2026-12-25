@@ -3,7 +3,7 @@
 import aiohttp
 import pytest
 from aiohttp import ClientSession
-from music_assistant_models.enums import MediaType, ProviderTier
+from music_assistant_models.enums import FlowStepType, MediaType, ProviderTier
 from music_assistant_models.errors import MediaNotFoundError
 from music_assistant_models.media_items import Podcast
 
@@ -20,6 +20,9 @@ async def test_provider_loads(mass: MusicAssistant) -> None:
 async def test_browse_search_and_stream(mass: MusicAssistant) -> None:
     """An added provider browses, searches and streams an episode."""
     step = await mass.config.setup_provider(DOMAIN)
+    assert step.type == FlowStepType.FORM
+    step = await mass.config.submit_setup_flow(step.flow_id, {"sign_in": False})
+    assert step.type == FlowStepType.FINISH
     assert step.result is not None
     provider = mass.get_provider(step.result["instance_id"])
     assert isinstance(provider, MusicProvider)

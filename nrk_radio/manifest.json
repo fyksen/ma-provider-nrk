@@ -8,6 +8,6 @@
   "provides": ["podcast"],
   "requirements": [],
   "documentation": "https://github.com/fyksen/ma-provider-nrk#readme",
-  "multi_instance": false,
+  "multi_instance": true,
   "icon": "podcast"
 }

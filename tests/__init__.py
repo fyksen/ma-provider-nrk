@@ -16,7 +16,7 @@ SESSION_PATH = "/_auth/web/session/token/refresh"
 LOGGED_IN: dict[str, Any] = {
     "authState": "loggedIn",
     "accessToken": "token-1",
-    "userInfo": {"sub": "user-1"},
+    "userInfo": {"sub": "user-1", "name": "User One"},
     "expiresIn": 3600,
 }
 
@@ -25,17 +25,26 @@ class FakeSessionEndpoint:
     """A stand-in for NRK's session endpoint that a test reconfigures per case."""
 
     def __init__(self) -> None:
-        """Serve a logged-in session until the test reconfigures the response."""
+        """Serve a logged-in session until the test reconfigures the answers."""
         self.status = 200
         self.payload: Any = dict(LOGGED_IN)
-        self.request_count = 0
+        # answers for one exact Cookie header, checked before the default payload
+        self.by_cookie: dict[str, Any] = {}
+        self.requests: list[str] = []
         self.server = TestServer(web.Application())
         self.server.app.router.add_post(SESSION_PATH, self._handle)
 
     async def _handle(self, request: web.Request) -> web.Response:
-        """Count the request and answer with the configured response."""
-        self.request_count += 1
-        return web.json_response(self.payload, status=self.status)
+        """Answer with the payload configured for the request's cookie header."""
+        cookie = request.headers.get("cookie", "")
+        self.requests.append(cookie)
+        payload = self.by_cookie.get(cookie, self.payload)
+        return web.json_response(payload, status=self.status)
+
+    @property
+    def request_count(self) -> int:
+        """Return how many session requests arrived."""
+        return len(self.requests)
 
     def url(self) -> str:
         """Return the endpoint url to point NrkAuth at."""

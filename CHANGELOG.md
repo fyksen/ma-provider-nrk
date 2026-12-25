@@ -3,6 +3,34 @@
 All notable changes to the NRK Radio provider for Music Assistant. Each version
 is published as a GitHub release of this repository.
 
+## 0.3.0 — 25 December 2026
+
+### Multiple NRK accounts
+
+One provider instance holds one NRK account, and the provider can be added once
+per account — the same pattern Music Assistant's Spotify provider uses. Each
+instance is named after the NRK user it is signed in as (for example
+*NRK Radio [Fredrik]*), and keeps that account's favourites, resume positions
+and progress reporting.
+
+- Adding the provider now asks whether to sign in with an NRK account. The
+  pasted cookie is checked with NRK before the instance is created, so a typo
+  never leaves a broken setup behind.
+- The provider's settings show who the instance is signed in as instead of the
+  cookie. The cookie is managed by the (re)configure flow, which is also how an
+  expired one is replaced.
+- A cookie stored by 0.2.0 keeps working: on the first load after upgrading it
+  moves to its new place on its own.
+
+### Which account a play is logged to
+
+Playback progress is reported to every account that has the played podcast in
+its favourites, and to no others. Restricting each user's music sources to
+their own NRK instance logs plays per person instead; the README documents the
+details.
+
+Released on Christmas Day — god jul! 🎄
+
 ## 0.2.0 — 24 December 2026
 
 ### NRK account sync (new, optional)

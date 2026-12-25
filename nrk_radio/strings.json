@@ -11,7 +11,14 @@
     },
     "session_cookie": {
       "label": "NRK session cookie",
-      "description": "Optional. Paste the full Cookie header printed by scripts/login.py or scripts/firefox_cookies.py from a browser logged in to radio.nrk.no to sync NRK favourites and listening progress."
+      "description": "The full Cookie header printed by scripts/login.py or scripts/firefox_cookies.py, from a browser logged in to radio.nrk.no."
+    },
+    "sign_in": {
+      "label": "Sign in with an NRK account",
+      "description": "Sync favourites and listening progress with your NRK account. One instance holds one account; add another instance for the next account."
+    },
+    "signed_in_as": {
+      "label": "Signed in to NRK as {0}."
     },
     "check_login": {
       "label": "Check NRK login",
@@ -26,7 +33,16 @@
     "check_nrk_login": "Check NRK login"
   },
   "errors": {
-    "session_cookie_expired": "The NRK session cookie is no longer accepted. Log in to radio.nrk.no in a browser and paste a fresh cookie in the provider's settings."
+    "session_cookie_expired": "The NRK session cookie is no longer accepted. Log in to radio.nrk.no in a browser and paste a fresh cookie in the provider's settings.",
+    "cookie_missing": "Paste the Cookie header printed by scripts/login.py or scripts/firefox_cookies.py to sign in.",
+    "cookie_rejected": "NRK did not accept this session cookie. Log in to radio.nrk.no in a browser, copy a fresh Cookie header and try again.",
+    "nrk_unreachable": "NRK could not be reached to check the session cookie. Please try again."
+  },
+  "setup_flow": {
+    "user": {
+      "title": "Set up NRK Radio",
+      "description": "NRK Radio works without an account: the podcast catalogue is open. Sign in to sync favourites and listening progress from your NRK account."
+    }
   },
   "manifest": {
     "name": "NRK Radio",

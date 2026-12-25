@@ -63,7 +63,7 @@ from .api import (
     split_podcast_id,
     stream_url_from_manifest,
 )
-from .auth import NrkAuth, NrkSessionUnavailable, normalize_session_cookie
+from .auth import NrkAuth, NrkSession, NrkSessionUnavailable, normalize_session_cookie
 
 if TYPE_CHECKING:
     from collections.abc import AsyncGenerator, Awaitable, Callable, Sequence
@@ -78,6 +78,10 @@ _T = TypeVar("_T")
 
 CONF_MAX_EPISODES = "max_episodes"
 CONF_SESSION_COOKIE = "session_cookie"
+CONF_USER_ID = "user_id"
+CONF_DISPLAY_NAME = "display_name"
+CONF_SIGNED_IN_AS = "signed_in_as"
+CONF_SIGN_IN = "sign_in"
 CONF_CHECK_LOGIN = "check_login"
 
 # A bare slug: the tasks controller resolves it under the background_task group.
@@ -117,9 +121,29 @@ async def setup(
 ) -> ProviderInstanceType:
     """Initialize provider(instance) with given configuration."""
     features = set(SUPPORTED_FEATURES)
-    if config.get_value(CONF_SESSION_COOKIE):
+    if _configured_cookie(mass, config.instance_id):
         features.add(ProviderFeature.LIBRARY_PODCASTS_EDIT)
     return NrkRadioProvider(mass, manifest, config, features)
+
+
+def _configured_cookie(mass: MusicAssistant, instance_id: str) -> str | None:
+    """
+    Return the session cookie an instance is configured with, if any.
+
+    The setup flow collects the cookie; until an upgrade has moved it there, the
+    option value of version 0.2.0 still counts.
+
+    :param mass: The Music Assistant server the provider loads in.
+    :param instance_id: The provider instance the cookie is for.
+    """
+    cookie = mass.config.get_provider_setup_value(instance_id, CONF_SESSION_COOKIE)
+    if isinstance(cookie, str) and cookie:
+        return cookie
+    # the option was a secure string, which the server stores encrypted at rest
+    legacy = mass.config.get_raw_provider_config_value(instance_id, CONF_SESSION_COOKIE)
+    if not isinstance(legacy, str) or not legacy:
+        return None
+    return mass.config.decrypt_string(legacy)
 
 
 class NrkRadioProvider(MusicProvider):
@@ -140,6 +164,11 @@ class NrkRadioProvider(MusicProvider):
         """Allow unlimited concurrent upstream source streams."""
         return None
 
+    @property
+    def instance_name_postfix(self) -> str | None:
+        """Return the NRK user's name, to tell the account's instances apart."""
+        return str(self.get_setup_value(CONF_DISPLAY_NAME) or "") or None
+
     async def handle_async_init(self) -> None:
         """Handle async initialization of the provider."""
         # psapi publishes no limit; it serves NRK's own national apps and answers a
@@ -150,11 +179,11 @@ class NrkRadioProvider(MusicProvider):
         self.auth = None
         self.user_id = None
         self._session_expired = False
-        raw_cookie = self.config.get_value(CONF_SESSION_COOKIE)
-        if isinstance(raw_cookie, str) and (cookie := normalize_session_cookie(raw_cookie)):
+        if cookie := normalize_session_cookie(self._session_cookie()):
             self.auth = NrkAuth(self.mass.http_session, self.throttler, cookie)
             try:
-                self.user_id = await self.auth.get_user_id()
+                session = await self.auth.get_session()
+                self.user_id = session.user_id
             except LoginFailed:
                 self.logger.exception("The NRK session cookie is no longer valid")
                 raise
@@ -166,6 +195,7 @@ class NrkRadioProvider(MusicProvider):
             stale = self.config.last_error
             if stale is not None and stale.error_code == LoginFailed.error_code:
                 self.mass.config.update_provider_last_error(self.instance_id, None)
+            await self._migrate_legacy_cookie(session)
             self.mass.tasks.register_scheduled_task(
                 task_id=f"{CHECK_LOGIN_TASK_ID}_{self.instance_id}",
                 name="Check NRK login",
@@ -176,6 +206,31 @@ class NrkRadioProvider(MusicProvider):
             )
         self.api = NrkApi(self.mass.http_session, self.throttler, self.auth)
 
+    async def _migrate_legacy_cookie(self, session: NrkSession) -> None:
+        """
+        Move a session cookie the 0.2.0 options hold into the setup data.
+
+        The setup flow owns the cookie now; the option is only read until it has
+        been moved, so an upgrade keeps working without the user doing anything.
+
+        :param session: The NRK session the cookie was just verified against.
+        """
+        legacy = self.mass.config.get_raw_provider_config_value(
+            self.instance_id, CONF_SESSION_COOKIE
+        )
+        if not isinstance(legacy, str) or not legacy:
+            return
+        if not self.get_setup_value(CONF_SESSION_COOKIE):
+            self._update_setup_data(CONF_SESSION_COOKIE, legacy)
+            self._update_setup_data(CONF_USER_ID, session.user_id)
+            self._update_setup_data(CONF_DISPLAY_NAME, session.display_name)
+        # the settings no longer hold the cookie; drop what an old version left
+        await self.mass.config.remove_provider_config_value(self.instance_id, CONF_SESSION_COOKIE)
+
+    def _session_cookie(self) -> str | None:
+        """Return the configured session cookie: setup data first, the 0.2.0 option behind it."""
+        return _configured_cookie(self.mass, self.instance_id)
+
     async def unload(self, is_removed: bool = False) -> None:  # noqa: FBT001, FBT002
         """Stop the scheduled login check when the provider unloads."""
         self.mass.tasks.unregister_scheduled_task(
@@ -184,18 +239,24 @@ class NrkRadioProvider(MusicProvider):
         )
 
     async def get_config_entries(self) -> tuple[ConfigEntry, ...]:
-        """Return Config entries to setup this provider."""
+        """
+        Return Config entries to setup this provider.
+
+        The session cookie is collected by the setup flow; the options surface
+        only shows who is signed in plus the tunables.
+        """
+        display_name = str(self.get_setup_value(CONF_DISPLAY_NAME) or "")
         entries: list[ConfigEntry] = [
             CONF_ENTRY_LIBRARY_SYNC_PODCASTS_HIDDEN,
             ConfigEntry(
-                key=CONF_SESSION_COOKIE,
-                type=ConfigEntryType.SECURE_STRING,
-                required=False,
+                key=CONF_SIGNED_IN_AS,
+                type=ConfigEntryType.LABEL,
                 category="account",
-                help_link="https://github.com/fyksen/ma-provider-nrk#optional-nrk-account-sync",
+                translation_params=[display_name],
+                hidden=not display_name,
             ),
         ]
-        if self.config.get_value(CONF_SESSION_COOKIE):
+        if self._session_cookie():
             entries.append(
                 ConfigEntry(
                     key=CONF_CHECK_LOGIN,

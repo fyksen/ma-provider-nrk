@@ -65,6 +65,8 @@ class NrkSession:
     access_token: str
     user_id: str
     expires_at: float
+    # the account's display name, used to tell instances apart
+    display_name: str | None = None
 
 
 class NrkSessionUnavailable(MusicAssistantError):
@@ -226,11 +228,13 @@ def _parse_session(data: dict[str, Any]) -> NrkSession | None:
         return None
     if not isinstance(user_id, str) or not user_id:
         return None
+    display_name = user.get("name") or user.get("given_name")
 
     return NrkSession(
         access_token=access_token,
         user_id=user_id,
         expires_at=_parse_expiry(data),
+        display_name=display_name if isinstance(display_name, str) and display_name else None,
     )
 
 

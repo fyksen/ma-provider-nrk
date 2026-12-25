@@ -21,8 +21,9 @@ repository's releases. It follows the
 - **Library** — add any podcast to your Music Assistant library and it syncs, picking
   up new episodes. With an NRK account, the library is your NRK favourites instead.
 - **Account sync (optional).** Log in once in a browser, paste the resulting session
-  cookie into the provider, and Music Assistant syncs favourites and listening
-  progress with NRK Radio.
+  cookie into the provider's setup form, and Music Assistant syncs favourites and
+  listening progress with NRK Radio. Add one instance per NRK account; each is
+  named after its user.
 - **Umbrella seasons.** Roughly a third of NRK's catalogue are "custom seasons": a
   season of an umbrella series that stands on its own as a podcast (for example
   *11. september*, a season of *Krig og fred*). These are treated as first-class
@@ -37,7 +38,9 @@ The server downloads the provider from this repository's latest release, install
 and keeps it updated on its own; there is nothing to mount, copy or build. Updating is
 a release here: the registry offers each new version to the channels it passes on.
 
-The only setting is an optional cap on episodes fetched per podcast (0 = all, most
+Adding the provider asks whether to sign in with an NRK account; that is
+optional, and the section below covers it. The only setting beyond it is an
+optional cap on episodes fetched per podcast (0 = all, most
 recent kept), useful for series with hundreds of episodes. With a cap set the
 provider stops fetching as soon as it has that many, so a long-running series such
 as Dagsnytt 18 (3,700+ episodes) lists quickly; uncapped, its full catalogue takes
@@ -53,8 +56,15 @@ not ask for your password either.
 To connect your account:
 
 1. Log in once at <https://radio.nrk.no> in a normal browser.
-2. Copy the full Cookie header for `radio.nrk.no`.
-3. Paste it into the provider's **NRK session cookie** setting.
+2. In Music Assistant, add the NRK Radio provider and tick **Sign in with an
+   NRK account**.
+3. Paste the full Cookie header for `radio.nrk.no` into the form.
+
+Music Assistant checks the cookie with NRK before the instance is created, so a
+typo never leaves you with a broken setup. The instance's settings then show who
+it is signed in as, and the cookie itself is managed by the flow: reconfigure
+the instance — the settings page offers it, and the same form comes back — to
+replace the cookie, for example when it has expired.
 
 The current NRK web session commonly sets cookies such as `nrk-auth-v2`,
 `nrk-auth-h`, `nrk-nrk-auth-opsession`, `nrk.opsession`, and `nrkidsrv`. Copy all
@@ -106,8 +116,31 @@ When NRK no longer accepts the cookie, the provider shows up as needing
 attention in Music Assistant's settings, the account sync stops, and the open
 catalogue keeps working. A hiccup at NRK's end is not mistaken for an expired
 cookie: it is logged and retried on the next check. To restore sync, log in at
-<https://radio.nrk.no> again, paste the fresh cookie into the **NRK session
-cookie** setting and press **Check NRK login**.
+<https://radio.nrk.no> again, reconfigure the instance with the fresh cookie and
+press **Check NRK login**.
+
+### Multiple accounts
+
+One provider instance holds one NRK account, and the provider can be added once
+per account — the same pattern Music Assistant's Spotify provider uses. Each
+instance is named after the NRK user it is signed in as, so two accounts show up
+as *NRK Radio [Fredrik]* and *NRK Radio [Kaja]*, and each keeps its own
+favourites, resume positions and progress. A podcast that only one account
+follows is synced only there; a podcast both accounts follow appears once in the
+Music Assistant library, served by both.
+
+### Which account a play is logged to
+
+Playback progress is reported to every account that has the played podcast in
+its favourites, and to no others. When only one account follows a podcast there
+is nothing to decide: whoever plays it, that account's history is updated.
+
+When several accounts follow the same podcast, Music Assistant can route plays
+per person instead: restrict each user's music sources to their own NRK
+instance in their user settings, and a play is logged once, to the account of
+the user who pressed play. Resume positions are then read from that account
+first too. Music Assistant's own play history is always per user, so resume
+positions inside Music Assistant stay per person either way.
 
 ## Notes and limitations
 
